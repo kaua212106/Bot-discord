@@ -4,7 +4,11 @@ import json
 import os
 import random
 import re
+import signal
+import sys
 import time
+import traceback
+import unicodedata
 from datetime import date, datetime
 
 import discord
@@ -31,18 +35,130 @@ def reais(v):
 trava_rank = asyncio.Lock()
 
 
-# os pontos ficam num arquivo dentro do Discord, então valem em qualquer celular
-async def abrir_ranking(guild):
-    canal = discord.utils.get(guild.text_channels, name="ranking-dados")
-    if canal is None:
-        canal = await guild.create_text_channel("ranking-dados", overwrites={
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+# ===== DADOS NO DISCORD: leitura segura e backup diário =====
+class DadosCorrompidos(Exception):
+    """O arquivo de dados está ilegível ou sumiu. A ação é travada para não sobrescrever nada."""
+    def __init__(self, nome):
+        super().__init__(nome)
+        self.nome = nome
+
+
+NOME_CANAL_BACKUP = "backup-dados"
+BACKUP_INTERVALO = 24 * 3600     # um backup por dia
+BACKUPS_GUARDADOS = 14           # quantos backups manter
+ultimo_alerta = {}
+
+
+def permissoes_ocultas(guild):
+    return {guild.default_role: discord.PermissionOverwrite(view_channel=False),
             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                  attach_files=True, read_message_history=True)})
+                                                  attach_files=True, read_message_history=True)}
+
+
+async def canal_dados(guild, nome):
+    canal = discord.utils.get(guild.text_channels, name=nome)
+    if canal is None:
+        canal = await guild.create_text_channel(nome, overwrites=permissoes_ocultas(guild))
+    return canal
+
+
+async def backups_de(guild, chave, limite=60):
+    # devolve [(mensagem, anexo)] do mais novo para o mais antigo
+    canal = discord.utils.get(guild.text_channels, name=NOME_CANAL_BACKUP)
+    if canal is None:
+        return []
+    achados = []
+    async for msg in canal.history(limit=limite):
+        if msg.author != guild.me:
+            continue
+        for anexo in msg.attachments:
+            if anexo.filename.startswith(chave + "-"):
+                achados.append((msg, anexo))
+    return achados
+
+
+async def alertar_travado(guild, chave):
+    agora = time.monotonic()
+    if agora - ultimo_alerta.get(chave, -1e9) < 600:      # no máximo um aviso a cada 10 minutos
+        return
+    ultimo_alerta[chave] = agora
+    try:
+        canal = await canal_equipe(guild, "alertas-bot")
+        await canal.send(
+            f"🚨 <@{guild.owner_id}> os dados de **{chave}** estão ilegíveis ou sumiram. "
+            "O bot travou tudo que usa esse arquivo para não apagar os saldos. "
+            "Use `/restaurar_backup` para voltar ao último backup.")
+    except discord.HTTPException as e:
+        print(f"Não consegui avisar sobre {chave}: {e!r}")
+
+
+async def ler_dados(guild, nome_canal, chave, padrao):
+    canal = await canal_dados(guild, nome_canal)
     async for msg in canal.history(limit=10):
         if msg.author == guild.me and msg.attachments:
-            return canal, msg, json.loads(await msg.attachments[0].read())
-    return canal, None, {"pontos": {}, "salas": []}
+            try:
+                dados = json.loads(await msg.attachments[0].read())
+                if not isinstance(dados, dict):
+                    raise ValueError("formato inesperado")
+            except ValueError as e:                        # arquivo corrompido: NÃO começa vazio
+                await alertar_travado(guild, chave)
+                raise DadosCorrompidos(chave) from e
+            return canal, msg, dados
+    if await backups_de(guild, chave, limite=30):          # já existiu backup, então o arquivo sumiu
+        await alertar_travado(guild, chave)
+        raise DadosCorrompidos(chave)
+    return canal, None, padrao                             # primeiro uso de verdade
+
+
+async def sem_travar(coro):
+    try:
+        await coro
+    except DadosCorrompidos:
+        pass
+
+
+# os pontos ficam num arquivo dentro do Discord, então valem em qualquer celular
+async def abrir_ranking(guild):
+    canal, msg, dados = await ler_dados(guild, "ranking-dados", "ranking", {"pontos": {}, "salas": []})
+    dados.setdefault("pontos", {})
+    dados.setdefault("salas", [])
+    return canal, msg, dados
+
+
+async def fazer_backup(guild):
+    canal = await canal_dados(guild, NOME_CANAL_BACKUP)
+    async for ultimo in canal.history(limit=1):
+        if (discord.utils.utcnow() - ultimo.created_at).total_seconds() < BACKUP_INTERVALO:
+            return False
+    carimbo = discord.utils.utcnow().strftime("%Y-%m-%d_%H%M")
+    arquivos = []
+    for chave, abrir, trava_x in (("ranking", abrir_ranking, trava_rank),
+                                  ("carteira", abrir_carteiras, trava_carteira)):
+        try:
+            async with trava_x:
+                _, msg, dados = await abrir(guild)
+        except DadosCorrompidos:
+            continue                                       # nunca faz backup de dado estragado
+        if msg is None:
+            continue
+        bruto = json.dumps(dados, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        arquivos.append(discord.File(io.BytesIO(bruto), f"{chave}-{carimbo}.json"))
+    if not arquivos:
+        return False
+    await canal.send(f"💾 Backup automático de {carimbo.replace('_', ' ')} (UTC)", files=arquivos)
+    antigos = [m async for m in canal.history(limit=100) if m.author == guild.me]
+    for m in antigos[BACKUPS_GUARDADOS:]:
+        await m.delete()
+    return True
+
+
+@tasks.loop(hours=1)
+async def backup_diario():
+    for g in bot.guilds:
+        try:
+            await fazer_backup(g)
+        except Exception as e:
+            print(f"Falha no backup: {e!r}")
 
 
 async def salvar_ranking(canal, msg, dados):
@@ -118,16 +234,20 @@ class Desfazer(discord.ui.View):
                             "partida": int(sala), "quando": int(time.time())})
                         carteira["movimentos"] = movimentos[-500:]
                         await salvar_carteiras(canal_carteira, msg_carteira, carteira)
+            stats = dados.setdefault("stats", {})
             for uid in map(str, r[1]):
-                st = dados["stats"][uid]
+                st = stats.get(uid)
+                if st is None:
+                    continue
                 chave = "v" if uid == vencedor else "d"
-                st[chave] = max(st[chave] - 1, 0)
+                st[chave] = max(st.get(chave, 0) - 1, 0)
             pontos = dados["pontos"].get(vencedor, 0) - 1
             if pontos > 0:
                 dados["pontos"][vencedor] = pontos
             else:
                 dados["pontos"].pop(vencedor, None)
-            dados["salas"].remove(int(sala))
+            if int(sala) in dados["salas"]:
+                dados["salas"].remove(int(sala))
             await salvar_ranking(canal, msg, dados)
         e.title = "Resultado desfeito"
         e.add_field(name="Desfeito por", value=it.user.mention)
@@ -336,53 +456,19 @@ class ConfirmarPagamentoView(discord.ui.View):
             return await it.response.send_message(
                 "🔒 Somente o dono e o Sub dono podem confirmar os pagamentos.", ephemeral=True)
         msg = it.message
-        if not msg.embeds or (msg.embeds[0].footer.text or "").endswith("|pago"):
+        if not msg.embeds or msg.embeds[0].footer.text.endswith("|pago"):
             return await it.response.send_message("Esta partida já foi confirmada.", ephemeral=True)
-        await it.response.defer(ephemeral=True)
         e = msg.embeds[0]
         e.color = 0x2ECC71
         e.add_field(name="Status", value=f"✅ Pagamentos confirmados por {it.user.mention}", inline=False)
-        rodape = e.footer.text or ""
-        e.set_footer(text=(rodape.split("|", 1)[0] + "|pago") if "|" in rodape else "pago")
+        e.set_footer(text=(e.footer.text.rsplit("|", 1)[0] + "|pago") if e.footer.text else "pix|pago")
         await msg.edit(embed=e, view=None)
-        await it.channel.send(
-            "✅ **Pagamentos confirmados!** Agora a equipe deve enviar o ID e a senha da sala do Free Fire.",
-            view=EnviarDadosSalaView())
-        await it.followup.send("✅ Pagamentos confirmados. Envie o ID e a senha da sala manualmente.", ephemeral=True)
-
-
-class DadosSalaModal(discord.ui.Modal, title="Enviar ID e senha da sala"):
-    sala_id = discord.ui.TextInput(label="ID da sala", placeholder="Digite o ID da sala", max_length=30)
-    senha = discord.ui.TextInput(label="Senha", placeholder="Digite a senha da sala", max_length=16)
-
-    async def on_submit(self, it: discord.Interaction):
-        if not da_equipe(it.user):
-            return await it.response.send_message("Somente o dono e o Sub dono podem enviar os dados.", ephemeral=True)
+        # Marca a sala como paga; o botão de envio do ID/senha só libera após esta etapa.
         topico = it.channel.topic or ""
-        jogadores = topico.split()[:2]
-        if len(jogadores) != 2 or not all(x.isdigit() for x in jogadores):
-            return await it.response.send_message("Não consegui identificar os dois jogadores desta sala.", ephemeral=True)
-        embed = discord.Embed(title="🎮 Sala Free Fire", color=0x2ECC71)
-        embed.add_field(name="ID da sala", value=f"`{self.sala_id.value.strip()}`", inline=False)
-        embed.add_field(name="Senha", value=f"`{self.senha.value.strip()}`", inline=False)
-        embed.set_footer(text=f"{' '.join(jogadores)};{it.user.id};")
-        mencoes = " ".join(f"<@{uid}>" for uid in jogadores)
-        await it.channel.send(
-            f"{mencoes}\n\n✅ **ID e senha enviados pela equipe.** Entrem na sala e, quando estiverem prontos, os dois devem tocar em **🚀 Iniciar sala (0/2)**.",
-            embed=embed, view=IniciarSala())
-        await it.response.send_message("✅ ID e senha enviados aos jogadores.", ephemeral=True)
-
-
-class EnviarDadosSalaView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="Enviar ID e senha", emoji="🎮", style=discord.ButtonStyle.primary,
-                       custom_id="sala:enviar_dados")
-    async def enviar(self, it: discord.Interaction, _):
-        if not da_equipe(it.user):
-            return await it.response.send_message("Somente o dono e o Sub dono podem enviar os dados.", ephemeral=True)
-        await it.response.send_modal(DadosSalaModal())
+        if "|pago" not in topico:
+            await it.channel.edit(topic=f"{topico}|pago")
+        await it.response.send_message("✅ Pagamentos desta partida confirmados.", ephemeral=True)
+        await it.channel.send("✅ **Os pagamentos foram conferidos pelo dono/Sub dono.** Agora o ADM pode enviar o ID e a senha da sala!")
 
 
 async def enviar_cobranca_pix(canal, guild, jogadores, valor_partida_centavos, taxa_centavos, adm_id):
@@ -445,6 +531,25 @@ class ConfirmarPartidaView(discord.ui.View):
                 await it.channel.send("⚠️ Não consegui identificar os dois jogadores para gerar a cobrança. Avise a administração.")
 
 
+class DadosSala(discord.ui.Modal, title="Sala do Free Fire"):
+    sala_id = discord.ui.TextInput(label="ID da sala", max_length=20)
+    senha = discord.ui.TextInput(label="Senha", max_length=20)
+
+    async def on_submit(self, it: discord.Interaction):
+        e = discord.Embed(title="🎮 Sala liberada", color=0xE5C07B)
+        e.add_field(name="ID", value=self.sala_id.value)
+        e.add_field(name="Senha", value=self.senha.value)
+        jogadores = []
+        async for msg in it.channel.history(limit=1, oldest_first=True):
+            jogadores = msg.raw_mentions
+        e.set_footer(text=f"{' '.join(map(str, jogadores))};{it.user.id};")
+        aviso = " ".join(f"<@{i}>" for i in jogadores)
+        await it.response.send_message(
+            f"{aviso}\n\n**AÇÃO DOS JOGADORES:** os dois devem tocar em **✅ Confirmar partida (0/2)** abaixo. "
+            "Quando os dois confirmarem, a cobrança Pix e a chave serão enviadas nesta sala.",
+            embed=e, view=IniciarSala())
+
+
 class IniciarSala(discord.ui.View):
     def __init__(self, total=0):
         super().__init__(timeout=None)
@@ -453,30 +558,22 @@ class IniciarSala(discord.ui.View):
 
     @discord.ui.button(label="🚀 Iniciar sala (0/2)", style=discord.ButtonStyle.success, custom_id="iniciar")
     async def iniciar(self, it: discord.Interaction, _):
-        await it.response.defer(ephemeral=True)
+        await it.response.defer()
         async with trava:
             msg = await it.channel.fetch_message(it.message.id)
-            if not msg.embeds:
-                return await it.followup.send("Não encontrei os dados desta sala.", ephemeral=True)
             e = msg.embeds[0]
-            rodape = e.footer.text or ""
-            try:
-                jogadores_txt, adm, prontos_txt = rodape.split(";", 2)
-            except ValueError:
-                return await it.followup.send("Dados de confirmação inválidos. Peça à equipe para reenviar o ID e a senha.", ephemeral=True)
-            jogadores = jogadores_txt.split()
-            prontos = prontos_txt.split()
-            if str(it.user.id) not in jogadores:
-                return await it.followup.send("Só os jogadores desta partida podem confirmar.", ephemeral=True)
-            if str(it.user.id) in prontos:
-                return await it.followup.send("Você já confirmou que está pronto.", ephemeral=True)
-            prontos.append(str(it.user.id))
-            e.set_footer(text=f"{jogadores_txt};{adm};{' '.join(prontos)}")
+            jogadores, adm, prontos = e.footer.text.split(";")
+            prontos = prontos.split()
+            eu = str(it.user.id)
+            if eu not in jogadores.split():
+                return await it.followup.send("Só os jogadores da partida.", ephemeral=True)
+            if eu in prontos:
+                return await it.followup.send("Você já confirmou.", ephemeral=True)
+            prontos.append(eu)
+            e.set_footer(text=f"{jogadores};{adm};{' '.join(prontos)}")
             await msg.edit(embed=e, view=IniciarSala(len(prontos)))
-        if len(prontos) < 2:
-            return await it.followup.send(f"Confirmação registrada ({len(prontos)}/2).", ephemeral=True)
-        await it.channel.send(f"🚀 <@{adm}> os dois jogadores confirmaram. **A partida pode começar! Boa sorte!**")
-        await it.followup.send("🚀 Confirmação dos dois jogadores registrada. A partida pode começar!", ephemeral=True)
+        if len(prontos) == 2:
+            await it.channel.send(f"<@{adm}> os dois jogadores confirmaram o início. A partida pode começar!")
 
 
 class Cancelar(discord.ui.Modal, title="Cancelar partida"):
@@ -499,6 +596,14 @@ class Cancelar(discord.ui.Modal, title="Cancelar partida"):
 class FecharSala(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+
+    @discord.ui.button(label="Enviar ID e senha", style=discord.ButtonStyle.success, custom_id="dados_sala")
+    async def dados(self, it: discord.Interaction, _):
+        if not da_equipe(it.user) and not discord.utils.get(it.user.roles, name=CARGO_ADM):
+            return await it.response.send_message("Só a equipe pode enviar.", ephemeral=True)
+        if "|pago" not in (it.channel.topic or ""):
+            return await it.response.send_message("🔒 O ID e a senha só podem ser enviados depois que o dono ou Sub dono confirmar os dois pagamentos.", ephemeral=True)
+        await it.response.send_modal(DadosSala())
 
     @discord.ui.button(label="Definir vencedor", emoji="🏆", style=discord.ButtonStyle.primary, custom_id="vencedor")
     async def vencedor(self, it: discord.Interaction, _):
@@ -523,6 +628,10 @@ class FecharSala(discord.ui.View):
         await it.channel.delete()
 
 
+AGUARDANDO_ADM = ("⏳ **Aguardando um ADM aceitar a partida...** "
+                  "Assim que um ADM aceitar, ele avisa aqui que vai organizá-la.")
+
+
 async def criar_sala(guild, jogadores, titulo, valor_partida_centavos=0):
     categoria = discord.utils.get(guild.categories, name=CATEGORIA_SALAS)
     if categoria is None:
@@ -544,9 +653,10 @@ async def criar_sala(guild, jogadores, titulo, valor_partida_centavos=0):
     await sala.send(
         f"**{titulo}**\n{jogadores[0].mention} x {jogadores[1].mention}\n"
         "💠 **Etapa 1 — confirmação e pagamento:** os dois jogadores devem confirmar abaixo. "
-        "Depois, realizem o Pix e enviem os comprovantes nesta sala. Após a conferência do dono/Sub dono, a equipe enviará o ID e a senha da sala.",
+        "Depois, realizem o Pix e enviem os comprovantes nesta sala. O ADM só poderá enviar ID e senha após a conferência do dono/Sub dono.",
         view=ConfirmarPartidaView())
     await sala.send("🛠️ **Ações da equipe** — após a liberação do pagamento, use os botões abaixo.", view=FecharSala())
+    await sala.send(AGUARDANDO_ADM)
     return sala
 
 
@@ -679,6 +789,13 @@ class Atender(discord.ui.View):
             await sala.set_permissions(it.user, view_channel=True, send_messages=True, attach_files=True)
             await sala.send(f"✅ {it.user.mention} vai organizar a partida.")
             await msg.delete()
+        try:                                   # limpa o aviso de espera da sala
+            async for m in sala.history(limit=30):
+                if m.author == it.guild.me and m.content == AGUARDANDO_ADM:
+                    await m.delete()
+                    break
+        except discord.HTTPException:
+            pass
         await it.followup.send(f"Você entrou em {sala.mention}", ephemeral=True)
 
 
@@ -1112,7 +1229,7 @@ COMO = ("1. Aguarde a equipe confirmar que você tem 18 anos ou mais.\n"
         "3. No painel do valor, toque no tipo de partida.\n"
         "4. Com dois jogadores, entre na sala criada e ambos toquem em **💠 Confirmar partida**.\n"
         "5. Realizem o Pix, enviem os comprovantes e aguardem o dono/Sub dono confirmar o pagamento.\n"
-        "6. Após a confirmação do Pix, a equipe envia o ID e a senha da sala. Os dois jogadores tocam em **🚀 Iniciar sala** para confirmar que estão prontos.\n"
+        "6. Só depois da confirmação o ADM envia ID e senha; então use **🚀 Iniciar sala**.\n"
         "7. No fim, o ADM marca o vencedor no ranking.\n\n"
         "Problema na partida? Abra um ticket.")
 
@@ -1130,6 +1247,116 @@ async def postar(guild, parte, embed, view=None):
         await canal.send(embed=embed)
 
 
+# ===== MENSAGENS DOS CANAIS NOVOS =====
+# Só escreve em canal que está totalmente vazio. Canal com qualquer mensagem não é tocado.
+def chave_canal(nome):
+    # "🎊・evento-da-manhã" -> "evento-da-manha" (sem emoji, separador e acento)
+    n = unicodedata.normalize("NFKD", nome.lower())
+    n = "".join(ch for ch in n if not unicodedata.combining(ch))
+    return re.sub(r"^[^a-z0-9]+", "", n)
+
+
+def achar_canais(guild, chave):
+    return [c for c in guild.text_channels if chave_canal(c.name) == chave]
+
+
+def ref_canal(guild, chave, padrao=None):
+    achados = achar_canais(guild, chave)
+    return achados[0].mention if achados else (padrao or f"#{chave}")
+
+
+def texto_precos():
+    linhas = []
+    for v in VALORES:
+        c = round(v * 100)
+        linhas.append(f"• {formatar_reais_centavos(c)} + {formatar_reais_centavos(taxa_para_centavos(c))} taxa")
+    return ("Cada jogador paga o **valor da partida + a taxa**. O vencedor recebe o **dobro do valor da partida**.\n\n"
+            + "\n".join(linhas))
+
+
+def mensagens_canais(g):
+    ticket = next((c.mention for c in g.text_channels if "ticket-x1-br" in c.name), "o canal de ticket")
+    ranking = next((c.mention for c in g.text_channels if "ranking-geral" in c.name), "#ranking-geral")
+    carteira = next((c.mention for c in g.text_channels if "carteira" in c.name), "#carteira")
+    regras_ev = ref_canal(g, "regras-evento")
+    return {
+        "evento": ("🎊 Eventos",
+                   f"Os eventos da **Org X1 BR** serão divulgados aqui, com data, horário e como participar.\n"
+                   f"As regras de cada evento ficam em {regras_ev}."),
+        "regras-evento": ("📋 Regras dos eventos",
+                          "Antes de cada evento, as regras e a premiação serão publicadas aqui. "
+                          "Leia tudo antes de participar."),
+        "ranking": ("🥇 Ranking",
+                    f"O ranking oficial de vitórias fica em {ranking}.\nCada vitória vale **1 ponto**."),
+        "premiacoes": ("🎖️ Premiações",
+                       "**Partidas**\n"
+                       "• O vencedor recebe o **dobro do valor da partida**, creditado na carteira.\n"
+                       f"• Para sacar, use **Solicitar saque** no painel de {carteira}; a equipe faz as transferências manualmente.\n\n"
+                       f"**Eventos**\nAs premiações dos eventos são divulgadas em {ref_canal(g, 'evento')}."),
+        "evento-da-manha": ("🌅 Evento da manhã",
+                            "Os eventos da manhã serão anunciados aqui, com horário e como participar."),
+        "evento-pix": ("🎊 Evento Pix",
+                       f"Os eventos com premiação em Pix serão anunciados aqui. Confira as regras em {regras_ev} antes de participar."),
+        "dobro-coins": ("🪙 Dobro de coins",
+                        "Quando houver promoção de **dobro de coins**, ela será anunciada aqui."),
+        "evento-rank": ("👑 Evento rank",
+                        "O evento do rank diário será divulgado aqui. Confira também o canal de regras."),
+        "pontos": ("⭐ Pontos",
+                   f"Cada vitória vale **1 ponto** no ranking.\n"
+                   f"Veja a classificação em {ranking} e toque em **Meu ranking** para saber sua posição."),
+        "ganhadores": ("🎖️ Ganhadores",
+                       "Os ganhadores de eventos, sorteios e premiações da **Org X1 BR** serão divulgados aqui."),
+        "perfil": ("👤 Perfil",
+                   f"Para ver seu saldo, suas estatísticas e suas movimentações, use o painel de {carteira}.\n"
+                   f"Para ver sua posição no ranking, toque em **Meu ranking** em {ranking}."),
+        "avisos": ("🔔 Avisos",
+                   "Os avisos oficiais da **Org X1 BR** serão publicados aqui pela equipe.\n"
+                   "Ative as notificações deste canal para não perder nenhuma novidade."),
+        "x1-br": ("🇧🇷 X1 BR",
+                  "Bem-vindo ao chat da comunidade **Org X1 BR**!\n"
+                  f"Converse com respeito e siga as regras do servidor. Qualquer problema, abra um ticket em {ticket}."),
+        "seja-streamer": ("🎥 Seja streamer",
+                          "Quer divulgar suas lives como streamer da **Org X1 BR**?\n"
+                          f"Abra um ticket em {ticket} e fale com a equipe. Vagas e requisitos serão divulgados aqui."),
+        "precos": ("💵 Valores das partidas", texto_precos()),
+        "destaques-diarios": ("⭐ Destaques diários",
+                              "Aqui a equipe publica os destaques do dia da **Org X1 BR**."),
+        "vendas-ff": ("🔵 Vendas FF",
+                      "Canal para anúncios de vendas ligadas ao Free Fire.\n\n"
+                      "• Confira tudo com cuidado antes de pagar.\n"
+                      f"• Em caso de golpe ou problema, abra um ticket em {ticket}.\n"
+                      "• Respeite as regras do servidor."),
+        "sorteio": ("🎰 Sorteios",
+                    "Os sorteios da **Org X1 BR** serão anunciados aqui. Ative as notificações para participar!"),
+        "vem-ser-analista": ("🕵️ Vem ser analista",
+                             "Quer ajudar a equipe da **Org X1 BR** como analista?\n"
+                             f"Abra um ticket em {ticket} e conte um pouco sobre você. Vagas e requisitos serão divulgados aqui."),
+        "mural-wins": ("🥇 Mural de wins",
+                       f"Mostre suas vitórias! Poste aqui o print das suas wins nas partidas.\n"
+                       f"O ranking oficial fica em {ranking}."),
+    }
+
+
+async def preencher_canais(guild):
+    # devolve (canais preenchidos, canais em que faltou permissão)
+    feitos, falhas = [], []
+    for chave, (titulo, texto) in mensagens_canais(guild).items():
+        for canal in achar_canais(guild, chave):
+            try:
+                vazio = True
+                async for _ in canal.history(limit=1):
+                    vazio = False
+                if not vazio:
+                    continue
+                e = discord.Embed(title=titulo, description=texto, color=0xE5C07B)
+                e.set_footer(text="ORG X1 BR")
+                await canal.send(embed=e)
+                feitos.append(canal.mention)
+            except (discord.Forbidden, discord.HTTPException):
+                falhas.append(canal.name)
+    return feitos, falhas
+
+
 # ===== CARTEIRA EM REAIS (valores armazenados em centavos) =====
 # O bot apenas registra os créditos de premiação; não recebe nem transfere dinheiro.
 trava_carteira = asyncio.Lock()
@@ -1145,23 +1372,12 @@ def formatar_creditos(valor):
 
 
 async def abrir_carteiras(guild):
-    canal = discord.utils.get(guild.text_channels, name="carteira-dados")
-    if canal is None:
-        canal = await guild.create_text_channel("carteira-dados", overwrites={
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                  attach_files=True, read_message_history=True)})
-    async for msg in canal.history(limit=10):
-        if msg.author == guild.me and msg.attachments:
-            try:
-                dados = json.loads(await msg.attachments[0].read())
-            except (ValueError, TypeError):
-                dados = {"saldos_centavos": {}, "movimentos": []}
-            dados.setdefault("saldos_centavos", {})
-            dados.setdefault("movimentos", [])
-            dados.setdefault("saques", {})
-            return canal, msg, dados
-    return canal, None, {"saldos_centavos": {}, "movimentos": [], "saques": {}}
+    canal, msg, dados = await ler_dados(guild, "carteira-dados", "carteira",
+                                        {"saldos_centavos": {}, "movimentos": [], "saques": {}})
+    dados.setdefault("saldos_centavos", {})
+    dados.setdefault("movimentos", [])
+    dados.setdefault("saques", {})
+    return canal, msg, dados
 
 
 async def salvar_carteiras(canal, msg, dados):
@@ -1538,25 +1754,39 @@ class Bot(discord.Client):
                 title="🎟️ Suporte", color=0xE5C07B,
                 description="Denúncia de xit, erro no resultado ou dúvida? Abra um ticket."), Ticket())
             await postar(guild, "como-apostar", discord.Embed(title="🕹️ Como jogar", color=0xE5C07B, description=COMO))
-            await painel_ranking(guild)
-            await painel_carteira(guild)
+            await preencher_canais(guild)
+            await sem_travar(painel_ranking(guild))
+            await sem_travar(painel_carteira(guild))
             await canal_saques_publicos(guild)
             await canal_config_pix(guild)
             await painel_disponiveis(guild)
             await canal_equipe(guild, "espera")
             await ajustar_acesso(guild, (await ler_estado(guild))[1])
+        if not getattr(self, "filas_restauradas", False):
+            self.filas_restauradas = True
+            for guild in self.guilds:
+                try:
+                    await reconstruir_filas(guild)
+                except discord.HTTPException as e:
+                    print(f"Não consegui restaurar as filas: {e!r}")
         if not sinal.is_running():
             sinal.start()
+        if not backup_diario.is_running():
+            backup_diario.start()
+        if not limpar_salas_sem_pagamento.is_running():
+            limpar_salas_sem_pagamento.start()
         print("Conectado como", self.user)
 
     async def close(self):
-        if sinal.is_running():
-            sinal.cancel()
-        for g in self.guilds:
-            try:
-                await status(g, False)
-            except discord.HTTPException:
-                pass
+        sinal.cancel()
+        backup_diario.cancel()
+        limpar_salas_sem_pagamento.cancel()
+        if not getattr(self, "perdeu_lideranca", False):   # se perdeu a vaga, o novo líder cuida do status
+            for g in self.guilds:
+                try:
+                    await status(g, False)
+                except discord.HTTPException:
+                    pass
         await super().close()
 
     async def setup_hook(self):
@@ -1573,7 +1803,6 @@ class Bot(discord.Client):
         self.add_view(Ticket())
         self.add_view(FecharTicket())
         self.add_view(IniciarSala())
-        self.add_view(EnviarDadosSalaView())
         self.add_view(ConfirmarPartidaView())
         self.add_view(Aprovacao())
         self.add_view(CarteiraView())
@@ -1799,6 +2028,19 @@ async def regras(it: discord.Interaction):
     await it.followup.send("Regras atualizadas: " + (", ".join(feitos) or "nenhum canal achado"), ephemeral=True)
 
 
+@bot.tree.command(description="Coloca uma mensagem nos canais vazios do servidor")
+@app_commands.guild_only()
+async def preencher(it: discord.Interaction):
+    if not da_equipe(it.user):
+        return await it.response.send_message("Só o dono e o Sub dono.", ephemeral=True)
+    await it.response.defer(ephemeral=True)
+    feitos, falhas = await preencher_canais(it.guild)
+    texto = ("Mensagem enviada em: " + ", ".join(feitos)) if feitos else "Nenhum canal vazio encontrado."
+    if falhas:
+        texto += "\nSem permissão em: " + ", ".join(falhas)[:1500]
+    await it.followup.send(texto[:1900], ephemeral=True)
+
+
 @bot.tree.command(description="Fecha os canais públicos para só o bot e a equipe escreverem")
 @app_commands.guild_only()
 async def fechar_canais(it: discord.Interaction):
@@ -1850,8 +2092,338 @@ async def trocar_paineis(it: discord.Interaction):
             await canal.send(embed=montar_embed(formato, reais(v)), view=Painel(formato))
 
 
-if __name__ == "__main__":
-    if not TOKEN:
-        raise RuntimeError("Defina a variável de ambiente DISCORD_TOKEN antes de iniciar o bot.")
+# ===== FILA QUE SOBREVIVE AO REINÍCIO =====
+async def reconstruir_filas(guild):
+    # a fila já está escrita no painel (campo "Jogadores"), então basta ler de volta
+    for canal in guild.text_channels:
+        if not re.search(r"(\dv\d)-(.+)", canal.name):
+            continue
+        async for msg in canal.history(limit=100):
+            if msg.author != guild.me or not msg.embeds or len(msg.embeds[0].fields) < 3:
+                continue
+            campos = msg.embeds[0].fields
+            achou = re.fullmatch(r"(.+?) \| <@!?(\d+)>", campos[2].value.strip())
+            if not achou or achou.group(1) not in modos(campos[0].value):
+                continue
+            async with trava:
+                filas.setdefault(msg.id, (int(achou.group(2)), achou.group(1)))
+
+
+# ===== SALA SEM PAGAMENTO FECHA SOZINHA =====
+TEMPO_SALA_SEM_PAGAMENTO = 60 * 60     # segundos até fechar uma sala sem pagamento confirmado
+AVISO_ANTES = 10 * 60                  # avisa tantos segundos antes de fechar
+salas_avisadas = set()
+ESPERA_ADM = 5 * 60                    # segundos sem ADM até chamar o dono e o Sub dono
+CHAMADO = "🔔 Nenhum ADM aceitou esta partida ainda."
+salas_sem_chamado = set()              # salas que não precisam mais ser conferidas
+
+
+async def chamar_equipe_se_sem_adm(guild, canal):
+    aguardando = chamado = False
+    async for m in canal.history(limit=50):
+        if m.author != guild.me:
+            continue
+        if m.content == AGUARDANDO_ADM:
+            aguardando = True
+        elif m.content.startswith(CHAMADO):
+            chamado = True
+    if chamado or not aguardando:          # já chamou antes, ou um ADM já aceitou
+        salas_sem_chamado.add(canal.id)
+        return
+    ids = [guild.owner_id]
+    cargo = discord.utils.get(guild.roles, name=CARGO_LIDER)
+    if cargo:
+        ids += [m.id for m in cargo.members]
+    mencoes = " ".join(f"<@{i}>" for i in dict.fromkeys(ids))
+    await canal.send(f"{CHAMADO} {mencoes}, podem assumir ou chamar um ADM?")
+    salas_sem_chamado.add(canal.id)
+
+
+async def encerrar_sala_sem_pagamento(guild, canal):
+    ids = (canal.topic or "").split()[:2]
+    e = discord.Embed(title="Sala encerrada por falta de pagamento", color=0xC23F3F,
+                      timestamp=discord.utils.utcnow())
+    e.add_field(name="Jogadores", value=" x ".join(f"<@{i}>" for i in ids) or "—", inline=False)
+    e.add_field(name="Motivo", value=f"Pagamento não confirmado em {TEMPO_SALA_SEM_PAGAMENTO // 60} minutos.")
+    await (await canal_historico(guild)).send(embed=e)
+    espera = discord.utils.get(guild.text_channels, name="espera")
+    if espera:                                             # tira o cartão "Atender" dessa sala
+        async with trava:
+            async for msg in espera.history(limit=100):
+                rodape = msg.embeds[0].footer.text if msg.embeds and msg.embeds[0].footer else None
+                if msg.author == guild.me and rodape and rodape.split()[-1] == str(canal.id):
+                    await msg.delete()
+                    break
+    salas_avisadas.discard(canal.id)
+    await canal.delete(reason="Pagamento não confirmado a tempo")
+
+
+async def limpar_salas(guild):
+    categoria = discord.utils.get(guild.categories, name=CATEGORIA_SALAS)
+    if categoria is None:
+        return
+    try:
+        _, _, dados = await abrir_ranking(guild)
+    except DadosCorrompidos:
+        return
+    agora = discord.utils.utcnow()
+    for canal in list(categoria.text_channels):
+        if not canal.name.startswith("sala-") or canal.id in dados["salas"]:
+            continue
+        idade = (agora - canal.created_at).total_seconds()
+        if idade >= ESPERA_ADM and canal.id not in salas_sem_chamado:
+            await chamar_equipe_se_sem_adm(guild, canal)
+        if "|pago" in (canal.topic or ""):
+            continue
+        if idade >= TEMPO_SALA_SEM_PAGAMENTO:
+            await encerrar_sala_sem_pagamento(guild, canal)
+        elif idade >= TEMPO_SALA_SEM_PAGAMENTO - AVISO_ANTES and canal.id not in salas_avisadas:
+            salas_avisadas.add(canal.id)
+            minutos = int((TEMPO_SALA_SEM_PAGAMENTO - idade) // 60) + 1
+            await canal.send(f"⚠️ Esta sala será fechada em cerca de {minutos} minuto(s) se o pagamento "
+                             "não for confirmado pelo dono/Sub dono.")
+
+
+@tasks.loop(minutes=2)
+async def limpar_salas_sem_pagamento():
+    for g in bot.guilds:
+        try:
+            await limpar_salas(g)
+        except Exception as e:
+            print(f"Falha ao limpar salas sem pagamento: {e!r}")
+
+
+# ===== AVISO QUANDO OS DADOS ESTÃO TRAVADOS + RESTAURAR BACKUP =====
+async def responder_travado(it, nome):
+    if it.guild:
+        await alertar_travado(it.guild, nome)
+    texto = ("🔒 O bot travou esta ação para proteger os dados (arquivo ilegível ou sumiu). "
+             "A equipe já foi avisada.")
+    try:
+        if it.response.is_done():
+            await it.followup.send(texto, ephemeral=True)
+        else:
+            await it.response.send_message(texto, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+async def erro_view(self, it, erro, item):
+    if isinstance(erro, DadosCorrompidos):
+        return await responder_travado(it, erro.nome)
+    traceback.print_exception(type(erro), erro, erro.__traceback__)
+
+
+async def erro_modal(self, it, erro):
+    if isinstance(erro, DadosCorrompidos):
+        return await responder_travado(it, erro.nome)
+    traceback.print_exception(type(erro), erro, erro.__traceback__)
+
+
+discord.ui.View.on_error = erro_view
+discord.ui.Modal.on_error = erro_modal
+
+
+@bot.tree.error
+async def erro_comando(it: discord.Interaction, erro):
+    original = getattr(erro, "original", erro)
+    if isinstance(original, DadosCorrompidos):
+        return await responder_travado(it, original.nome)
+    traceback.print_exception(type(erro), erro, erro.__traceback__)
+
+
+@bot.tree.command(name="restaurar_backup", description="Volta a carteira ou o ranking para o último backup")
+@app_commands.guild_only()
+@app_commands.describe(qual="O que restaurar")
+@app_commands.choices(qual=[app_commands.Choice(name="Carteira", value="carteira"),
+                            app_commands.Choice(name="Ranking", value="ranking")])
+async def restaurar_backup(it: discord.Interaction, qual: app_commands.Choice[str]):
+    if not da_equipe(it.user):
+        return await it.response.send_message("Só o dono e o Sub dono.", ephemeral=True)
+    await it.response.defer(ephemeral=True)
+    chave = qual.value
+    achados = await backups_de(it.guild, chave)
+    if not achados:
+        return await it.followup.send("Não achei nenhum backup.", ephemeral=True)
+    msg_backup, anexo = achados[0]
+    bruto = await anexo.read()
+    try:
+        if not isinstance(json.loads(bruto), dict):
+            raise ValueError("formato inesperado")
+    except ValueError:
+        return await it.followup.send("O backup mais recente também está ilegível.", ephemeral=True)
+    if chave == "carteira":
+        nome_canal, trava_x, nome_arquivo = "carteira-dados", trava_carteira, "carteira-reais.json"
+    else:
+        nome_canal, trava_x, nome_arquivo = "ranking-dados", trava_rank, "ranking.json"
+    async with trava_x:
+        canal = await canal_dados(it.guild, nome_canal)
+        atual = None
+        async for m in canal.history(limit=10):
+            if m.author == it.guild.me and m.attachments:
+                atual = m
+                break
+        arquivo = discord.File(io.BytesIO(bruto), nome_arquivo)
+        if atual:
+            await atual.edit(attachments=[arquivo])
+        else:
+            await canal.send(file=arquivo)
+    if chave == "ranking":
+        await sem_travar(painel_ranking(it.guild))
+    await it.followup.send(
+        f"✅ {qual.name} restaurada do backup de {discord.utils.format_dt(msg_backup.created_at, 'f')}. "
+        "O que aconteceu depois desse backup precisa ser refeito.", ephemeral=True)
+
+
+# ===== REVEZAMENTO ENTRE DOIS CELULARES (só um fica com o bot ligado) =====
+CANAL_LIDER = "lider-bot"   # canal escondido onde os dois combinam quem manda
+TTL = 30                    # segundos sem sinal do líder = considerado caído
+BATIDA = 10                 # de quanto em quanto tempo o líder avisa que está vivo
+ESPERA = 8                  # de quanto em quanto tempo o reserva confere
+SORTEIO = 4                 # sorteio: cada um espera de 0 a 4 s antes de tentar assumir
+CONFIRMA = 4                # depois de assumir, espera e confere se ninguém passou na frente
+ID = f"{os.getenv('NOME_HOST', 'host')}-{random.randint(1000, 9999)}"
+
+
+def texto_lider(dono):
+    return json.dumps({"dono": dono, "ts": int(time.time())})
+
+
+async def achar_canal_lider(cli):
+    async for g in cli.fetch_guilds(limit=1):
+        guild = await cli.fetch_guild(g.id)
+        for c in await guild.fetch_channels():
+            if c.name == CANAL_LIDER:
+                return c
+        eu = await guild.fetch_member(cli.user.id)
+        return await guild.create_text_channel(CANAL_LIDER, overwrites={
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            eu: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                            read_message_history=True)})
+    raise RuntimeError("O bot não está em nenhum servidor.")
+
+
+async def ler_lider(cli, canal):
+    # devolve (mensagem, dono, idade em segundos); a hora vem do Discord, não do celular
+    async for msg in canal.history(limit=5):
+        if msg.author.id == cli.user.id:
+            try:
+                dono = json.loads(msg.content).get("dono")
+            except (ValueError, AttributeError):
+                dono = None
+            idade = (discord.utils.utcnow() - (msg.edited_at or msg.created_at)).total_seconds()
+            return msg, dono, idade
+    return None, None, 0
+
+
+async def dormir(seg, parar):
+    try:
+        await asyncio.wait_for(parar.wait(), seg)
+    except asyncio.TimeoutError:
+        pass
+
+
+async def tentar_assumir(cli, canal, parar):
+    await dormir(random.uniform(0, SORTEIO), parar)      # o sorteio: quem acordar primeiro tenta primeiro
+    if parar.is_set():
+        return None
+    msg, dono, idade = await ler_lider(cli, canal)
+    if dono is not None and idade < TTL:
+        return None                                      # já existe um líder vivo
+    if msg:
+        await msg.edit(content=texto_lider(ID))
+    else:
+        await canal.send(texto_lider(ID))
+    await dormir(CONFIRMA, parar)
+    msg, dono, _ = await ler_lider(cli, canal)           # confere se ninguém passou na frente
+    return msg if dono == ID else None
+
+
+async def bater(cli, canal):
+    msg, dono, _ = await ler_lider(cli, canal)
+    if dono != ID:
+        return False
+    await msg.edit(content=texto_lider(ID))
+    return True
+
+
+async def batida(cli, canal, perdi):
+    ultimo_ok = time.monotonic()
+    while True:
+        await asyncio.sleep(BATIDA)
+        try:
+            if not await asyncio.wait_for(bater(cli, canal), BATIDA):
+                print(f"[{ID}] outro host assumiu, saindo")
+                perdi.set()
+                return
+            ultimo_ok = time.monotonic()
+        except Exception as e:
+            print(f"[{ID}] falha ao avisar que estou vivo: {e!r}")
+            if time.monotonic() - ultimo_ok >= TTL - BATIDA:
+                print(f"[{ID}] sem conexão há muito tempo, saindo")
+                perdi.set()
+                return
+
+
+async def liberar(cli, canal):
+    try:
+        msg, dono, _ = await ler_lider(cli, canal)
+        if msg and dono == ID:
+            await msg.edit(content=texto_lider(None))    # libera na hora para o outro assumir
+    except Exception as e:
+        print(f"[{ID}] não consegui liberar a vaga: {e!r}")
+
+
+async def principal():
     discord.utils.setup_logging()
-    bot.run(TOKEN, log_handler=None)
+    cli = discord.Client(intents=discord.Intents.none())  # só para conversar com a API, não liga o bot
+    await cli.login(TOKEN)
+    parar, perdi = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for s in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(s, parar.set)
+        except NotImplementedError:
+            pass
+    canal = await achar_canal_lider(cli)
+
+    print(f"[{ID}] em espera, aguardando a vez de assumir...")
+    assumiu = False
+    while not parar.is_set():
+        if await tentar_assumir(cli, canal, parar):
+            assumiu = True
+            break
+        await dormir(ESPERA, parar)
+    if parar.is_set():
+        if assumiu:
+            await liberar(cli, canal)
+        await cli.close()
+        return 0
+
+    print(f"[{ID}] 👑 virei o líder, ligando o bot")
+    t_bot = asyncio.create_task(bot.start(TOKEN))
+    t_bat = asyncio.create_task(batida(cli, canal, perdi))
+    t_parar = asyncio.create_task(parar.wait())
+    t_perdi = asyncio.create_task(perdi.wait())
+    await asyncio.wait({t_bot, t_parar, t_perdi}, return_when=asyncio.FIRST_COMPLETED)
+
+    codigo = 0                       # 0 = você mandou parar (Ctrl+C)
+    if perdi.is_set():
+        bot.perdeu_lideranca = True  # o novo líder cuida do status, não escrevo "offline"
+        codigo = 3
+    elif not parar.is_set():
+        codigo = 1                   # o bot caiu sozinho
+        if t_bot.done() and not t_bot.cancelled() and t_bot.exception():
+            print(f"[{ID}] o bot caiu: {t_bot.exception()!r}")
+    for t in (t_bat, t_parar, t_perdi):
+        t.cancel()
+    await bot.close()
+    await asyncio.gather(t_bot, return_exceptions=True)
+    if not perdi.is_set():
+        await liberar(cli, canal)
+    await cli.close()
+    return codigo
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(principal()))
