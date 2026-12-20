@@ -9,7 +9,7 @@ import sys
 import time
 import traceback
 import unicodedata
-from datetime import date, datetime
+from datetime import datetime
 
 import discord
 from discord import app_commands
@@ -19,7 +19,6 @@ from discord.ext import tasks
 TOKEN = os.getenv("DISCORD_TOKEN")           # nunca escreva o token no código
 CARGO_LIDER = "Sub dono"                     # nome exato do cargo (o dono do servidor já conta)
 CARGO_ADM = "ADM"
-CARGO_ADULTO = "+18"
 CATEGORIA_SALAS = "Salas"
 VALORES = [100, 50, 40, 30, 20, 10, 5, 4, 3, 2, 1,
            0.90, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20, 0.10]
@@ -133,7 +132,12 @@ async def fazer_backup(guild):
     carimbo = discord.utils.utcnow().strftime("%Y-%m-%d_%H%M")
     arquivos = []
     for chave, abrir, trava_x in (("ranking", abrir_ranking, trava_rank),
-                                  ("carteira", abrir_carteiras, trava_carteira)):
+                                  ("carteira", abrir_carteiras, trava_carteira),
+                                  ("financeiro-adm", abrir_financeiro_adm, trava_financeiro),
+                                  ("org-config", abrir_dados_org, trava_org),
+                                  ("auditoria", abrir_auditoria, trava_org),
+                                  ("reputacao", abrir_reputacao, trava_org),
+                                  ("contestacoes", abrir_contestacoes, trava_org)):
         try:
             async with trava_x:
                 _, msg, dados = await abrir(guild)
@@ -249,6 +253,7 @@ class Desfazer(discord.ui.View):
             if int(sala) in dados["salas"]:
                 dados["salas"].remove(int(sala))
             await salvar_ranking(canal, msg, dados)
+        await reverter_ap_adm(it.guild, sala)
         e.title = "Resultado desfeito"
         e.add_field(name="Desfeito por", value=it.user.mention)
         await it.message.edit(embed=e, view=None)
@@ -313,6 +318,12 @@ class Vencedor(discord.ui.View):
                     st["v" if p.id == jogador.id else "d"] += 1
                 await salvar_ranking(canal, msg, dados)
             await registrar(it, jogador, jogadores, premio_centavos)
+            partes_topico = (it.channel.topic or "").split()
+            adm_id = partes_topico[3] if len(partes_topico) >= 4 else None
+            valor_base_centavos = int(partes_topico[2]) if len(partes_topico) >= 3 else 0
+            eh_adm_responsavel = len(partes_topico) >= 5 and partes_topico[4].split("|", 1)[0] == "adm"
+            if adm_id and eh_adm_responsavel:
+                await registrar_ap_adm(it.guild, adm_id, it.channel.id, valor_base_centavos)
             await it.channel.send(
                 f"🏆 {jogador.mention} venceu, ganhou 1 ponto e recebeu **{formatar_reais_centavos(premio_centavos)}** na carteira!")
         return clique
@@ -787,6 +798,12 @@ class Atender(discord.ui.View):
             if it.user in jogadores:
                 return await it.followup.send("Você está nessa partida.", ephemeral=True)
             await sala.set_permissions(it.user, view_channel=True, send_messages=True, attach_files=True)
+            partes_topico = (sala.topic or "").split()
+            if len(partes_topico) >= 3:
+                # Guarda o responsável pela sala sem alterar os IDs dos jogadores nem o valor AP.
+                eh_adm = discord.utils.get(it.user.roles, name=CARGO_ADM) is not None
+                novo_topico = " ".join(partes_topico[:3] + [str(it.user.id), "adm" if eh_adm else "equipe"])
+                await sala.edit(topic=novo_topico)
             await sala.send(f"✅ {it.user.mention} vai organizar a partida.")
             await msg.delete()
         try:                                   # limpa o aviso de espera da sala
@@ -859,8 +876,14 @@ class Painel(discord.ui.View):
             self.so_capa.style = discord.ButtonStyle.secondary
 
     async def entrar(self, it: discord.Interaction, modo):
-        if not discord.utils.get(it.user.roles, name=CARGO_ADULTO):
-            return await it.response.send_message("Aguarde a equipe confirmar sua idade.", ephemeral=True)
+        try:
+            _, _, cfg_org = await abrir_dados_org(it.guild)
+            if cfg_org.get("manutencao", {}).get("ativa", False):
+                return await it.response.send_message(
+                    "🛠️ Estamos em manutenção e as novas partidas estão temporariamente pausadas. Tente novamente mais tarde.",
+                    ephemeral=True)
+        except DadosCorrompidos:
+            return await it.response.send_message("⚠️ Sistema temporariamente indisponível. A equipe foi avisada.", ephemeral=True)
         await it.response.defer()
         async with trava:
             campos = it.message.embeds[0].fields
@@ -931,58 +954,6 @@ class Painel(discord.ui.View):
 
 def da_equipe(m):
     return m.id == m.guild.owner_id or discord.utils.get(m.roles, name=CARGO_LIDER) is not None
-
-
-async def canal_aprovacao(guild):
-    canal = discord.utils.get(guild.text_channels, name="aprovacoes")
-    if canal:
-        return canal
-    perms = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
-             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True)}
-    cargo = discord.utils.get(guild.roles, name=CARGO_LIDER)
-    if cargo:
-        perms[cargo] = discord.PermissionOverwrite(view_channel=True)
-    return await guild.create_text_channel("aprovacoes", overwrites=perms)
-
-
-async def pedir_aprovacao(membro):
-    e = discord.Embed(title="Confirmar idade", description=f"{membro.mention} ({membro})")
-    e.set_footer(text=str(membro.id))
-    canal = await canal_aprovacao(membro.guild)
-    await canal.send(embed=e, view=Aprovacao())
-
-
-class Aprovacao(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    async def alvo(self, it):
-        if not da_equipe(it.user):
-            await it.response.send_message("Só a equipe pode usar.", ephemeral=True)
-            return None
-        membro = it.guild.get_member(int(it.message.embeds[0].footer.text))
-        if membro is None:
-            await it.response.edit_message(content="Essa pessoa já saiu.", view=None)
-        return membro
-
-    @discord.ui.button(label="Aprovar +18", style=discord.ButtonStyle.success, custom_id="aprovar")
-    async def aprovar(self, it: discord.Interaction, _):
-        membro = await self.alvo(it)
-        if membro is None:
-            return
-        cargo = discord.utils.get(it.guild.roles, name=CARGO_ADULTO)
-        if cargo is None:
-            cargo = await it.guild.create_role(name=CARGO_ADULTO)
-        await membro.add_roles(cargo)
-        await it.response.edit_message(content=f"Aprovado por {it.user.mention}", view=None)
-
-    @discord.ui.button(label="Expulsar", style=discord.ButtonStyle.danger, custom_id="expulsar")
-    async def expulsar(self, it: discord.Interaction, _):
-        membro = await self.alvo(it)
-        if membro is None:
-            return
-        await membro.kick(reason="Não aprovado na verificação de idade")
-        await it.response.edit_message(content=f"Expulso por {it.user.mention}", view=None)
 
 
 # o estado fica salvo na própria mensagem, então vale em qualquer celular
@@ -1064,64 +1035,41 @@ async def sinal():
 
 
 TEXTO_VAGA = ("Quer fazer parte da equipe da **Org X1 BR**? Como ADM você organiza as partidas, "
-              "ajuda os jogadores e cresce junto com a org.\n\n"
-              "**Requisitos:** ter 18 anos ou mais e passar pela aprovação.\n\n"
-              "🔒 O formulário pede CPF e data de nascimento. Só o dono e o Sub dono analisam, "
-              "e o canal com os dados é apagado após a decisão.")
-
-
-def cpf_valido(texto):
-    n = [int(c) for c in texto if c.isdigit()]
-    if len(n) != 11 or len(set(n)) == 1:
-        return False
-    return all(sum(v * (t + 1 - i) for i, v in enumerate(n[:t])) * 10 % 11 % 10 == n[t] for t in (9, 10))
+              "ajuda os jogadores e cresce junto com a org.\\n\\n"
+              "**Como funciona:** envie seus dados básicos e aguarde a aprovação manual "
+              "do dono ou Sub dono. Não solicitamos CPF nem data de nascimento.")
 
 
 class Formulario(discord.ui.Modal, title="Candidatura para ADM"):
-    nome = discord.ui.TextInput(label="Nome", max_length=60)
-    cpf = discord.ui.TextInput(label="CPF (só o dono e o Sub dono analisam)", min_length=11, max_length=14)
-    # Modais do Discord não permitem formatar o texto enquanto a pessoa digita.
-    # Aceitamos DDMMAAAA e inserimos as barras automaticamente ao processar.
-    nascimento = discord.ui.TextInput(
-        label="Data de nascimento (DD/MM/AAAA)", min_length=8, max_length=10,
-        placeholder="Digite 8 números: DDMMAAAA")
+    nome = discord.ui.TextInput(label="Como podemos te chamar?", max_length=60)
     horarios = discord.ui.TextInput(label="Dias e horários disponíveis", max_length=200)
-    experiencia = discord.ui.TextInput(label="Já foi ADM? Por que quer entrar?",
-                                       style=discord.TextStyle.paragraph, max_length=900)
+    experiencia = discord.ui.TextInput(
+        label="Já foi ADM? Por que quer entrar?",
+        style=discord.TextStyle.paragraph, max_length=900)
 
     async def on_submit(self, it: discord.Interaction):
-        numeros_data = "".join(c for c in self.nascimento.value if c.isdigit())
-        if len(numeros_data) != 8:
-            return await it.response.send_message(
-                "Data inválida. Digite os 8 números no formato DDMMAAAA; as barras serão colocadas automaticamente.",
-                ephemeral=True)
-        nascimento_formatado = f"{numeros_data[:2]}/{numeros_data[2:4]}/{numeros_data[4:]}"
-        try:
-            d = datetime.strptime(nascimento_formatado, "%d/%m/%Y").date()
-        except ValueError:
-            return await it.response.send_message("Data inválida. Confira dia, mês e ano.", ephemeral=True)
-        hoje = date.today()
-        if hoje.year - d.year - ((hoje.month, hoje.day) < (d.month, d.day)) < 18:
-            return await it.response.send_message("A vaga é apenas para maiores de 18 anos.", ephemeral=True)
-        if not cpf_valido(self.cpf.value):
-            return await it.response.send_message("CPF inválido. Confira os números.", ephemeral=True)
         await it.response.defer(ephemeral=True)
         g = it.guild
         nome_canal = f"candidato-{it.user.id}"
         if discord.utils.get(g.text_channels, name=nome_canal):
             return await it.followup.send("Você já tem um pedido aberto.", ephemeral=True)
-        ver = discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True)
-        perms = {g.default_role: discord.PermissionOverwrite(view_channel=False), g.me: ver, it.user: ver}
+        ver = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
+        perms = {
+            g.default_role: discord.PermissionOverwrite(view_channel=False),
+            g.me: ver, it.user: ver
+        }
         cargo = discord.utils.get(g.roles, name=CARGO_LIDER)
         if cargo:
             perms[cargo] = ver
         canal = await g.create_text_channel(nome_canal, overwrites=perms)
-        e = discord.Embed(title="Candidatura para ADM", description=it.user.mention, color=0xE5C07B)
-        for campo in (self.nome, self.cpf, self.nascimento, self.horarios, self.experiencia):
-            valor_campo = nascimento_formatado if campo is self.nascimento else campo.value
-            e.add_field(name=campo.label, value=valor_campo, inline=False)
+        e = discord.Embed(
+            title="Candidatura para ADM", description=it.user.mention, color=0xE5C07B)
+        e.add_field(name=self.nome.label, value=self.nome.value, inline=False)
+        e.add_field(name=self.horarios.label, value=self.horarios.value, inline=False)
+        e.add_field(name=self.experiencia.label, value=self.experiencia.value, inline=False)
         e.set_footer(text=str(it.user.id))
-        await canal.send("Aguarde a análise da equipe.", embed=e, view=Analise())
+        await canal.send("Aguarde a análise manual do dono ou Sub dono.", embed=e, view=Analise())
         await it.followup.send(f"Pedido enviado: {canal.mention}", ephemeral=True)
 
 
@@ -1154,12 +1102,24 @@ class Analise(discord.ui.View):
         await it.response.defer()
         membro = it.guild.get_member(int(it.message.embeds[0].footer.text))
         cargo = discord.utils.get(it.guild.roles, name=CARGO_ADM)
-        if aprovado and (membro is None or cargo is None):
-            return await it.followup.send("Candidato ou cargo ADM não encontrado.", ephemeral=True)
+        if aprovado and membro is None:
+            return await it.followup.send("Candidato não encontrado. Ele precisa continuar no servidor.", ephemeral=True)
         if aprovado:
+            if cargo is None:
+                cargo = await it.guild.create_role(name=CARGO_ADM, reason="Cargo da equipe ADM")
             await membro.add_roles(cargo)
-        texto = ("✅ Você foi aprovado como ADM!" if aprovado
-                 else "❌ Seu pedido de ADM não foi aprovado.")
+            canal_adm = await criar_canal_financeiro_adm(it.guild, membro)
+            _, _, financeiro = await abrir_financeiro_adm(it.guild)
+            horario = financeiro.get("config", {}).get("horario", "20:00")
+            texto = (
+                "✅ **Você foi aprovado como ADM da organização!**\\n\\n"
+                "• A conta utilizada para organizar as partidas será a conta da organização.\\n"
+                f"• Todos os APs concluídos que você puxar serão contabilizados e pagos no horário configurado: **{horario} (Brasília)**.\\n"
+                "• O histórico e os valores ficam no seu canal financeiro privado.\\n"
+                f"• Acesse {canal_adm.mention} para acompanhar suas partidas e pagamentos."
+            )
+        else:
+            texto = "❌ Seu pedido de ADM não foi aprovado."
         dono_id = int(it.message.embeds[0].footer.text)
         await it.message.delete()  # apaga os dados pessoais
         await it.channel.send(f"<@{dono_id}> {texto}", view=Ciente())
@@ -1224,14 +1184,13 @@ class Ticket(discord.ui.View):
         await it.followup.send(f"Ticket criado: {canal.mention}", ephemeral=True)
 
 
-COMO = ("1. Aguarde a equipe confirmar que você tem 18 anos ou mais.\n"
-        "2. Escolha o canal do modo que quer jogar.\n"
-        "3. No painel do valor, toque no tipo de partida.\n"
-        "4. Com dois jogadores, entre na sala criada e ambos toquem em **💠 Confirmar partida**.\n"
-        "5. Realizem o Pix, enviem os comprovantes e aguardem o dono/Sub dono confirmar o pagamento.\n"
-        "6. Só depois da confirmação o ADM envia ID e senha; então use **🚀 Iniciar sala**.\n"
-        "7. No fim, o ADM marca o vencedor no ranking.\n\n"
-        "Problema na partida? Abra um ticket.")
+COMO = ("1. Escolha o canal do modo que quer jogar.\\n"
+        "2. No painel do valor, toque no tipo de partida.\\n"
+        "3. Com dois jogadores, entre na sala criada e ambos toquem em **💠 Confirmar partida**.\\n"
+        "4. Realizem o Pix, enviem os comprovantes e aguardem o dono/Sub dono confirmar o pagamento.\\n"
+        "5. Só depois da confirmação o ADM envia ID e senha; então use **🚀 Iniciar sala**.\\n"
+        "6. No fim, o ADM marca o vencedor no ranking.\\n\\n"
+        "Não é necessária aprovação de idade para jogar. Problema na partida? Abra um ticket.")
 
 
 async def postar(guild, parte, embed, view=None):
@@ -1360,10 +1319,6 @@ async def preencher_canais(guild):
 # ===== CARTEIRA EM REAIS (valores armazenados em centavos) =====
 # O bot apenas registra os créditos de premiação; não recebe nem transfere dinheiro.
 trava_carteira = asyncio.Lock()
-
-
-def usuario_verificado(membro):
-    return discord.utils.get(membro.roles, name=CARGO_ADULTO) is not None
 
 
 def formatar_creditos(valor):
@@ -1502,21 +1457,12 @@ async def registrar_saque_publico(guild, membro, valor_centavos):
     await canal.send(embed=e)
 
 
-async def exigir_verificacao(it):
-    if not usuario_verificado(it.user):
-        await it.response.send_message("🔒 Sua conta ainda nao foi aprovada no cargo +18.", ephemeral=True)
-        return False
-    return True
-
-
 class ModalSaque(discord.ui.Modal, title="Solicitar saque"):
     chave_pix = discord.ui.TextInput(
         label="Sua chave Pix", placeholder="CPF, CNPJ, e-mail, telefone ou chave aleatória",
         min_length=1, max_length=100)
 
     async def on_submit(self, it: discord.Interaction):
-        if not await exigir_verificacao(it):
-            return
         g = it.guild
         nome = f"saque-{it.user.id}"
         aberto = discord.utils.get(g.text_channels, name=nome)
@@ -1677,8 +1623,6 @@ class CarteiraView(discord.ui.View):
 
     @discord.ui.button(label="Carteira", emoji="👛", style=discord.ButtonStyle.primary, custom_id="carteira:saldo")
     async def saldo(self, it: discord.Interaction, _):
-        if not await exigir_verificacao(it):
-            return
         await it.response.defer(ephemeral=True)
         async with trava_carteira:
             _, _, dados = await abrir_carteiras(it.guild)
@@ -1687,8 +1631,6 @@ class CarteiraView(discord.ui.View):
 
     @discord.ui.button(label="Solicitar saque", emoji="↗️", style=discord.ButtonStyle.secondary, custom_id="carteira:sacar")
     async def sacar(self, it: discord.Interaction, _):
-        if not await exigir_verificacao(it):
-            return
         async with trava_carteira:
             _, _, dados = await abrir_carteiras(it.guild)
             saldo = int(dados.setdefault("saldos_centavos", {}).get(str(it.user.id), 0))
@@ -1704,8 +1646,6 @@ class CarteiraView(discord.ui.View):
 
     @discord.ui.button(label="Histórico", emoji="📋", style=discord.ButtonStyle.secondary, custom_id="carteira:historico")
     async def historico(self, it: discord.Interaction, _):
-        if not await exigir_verificacao(it):
-            return
         await it.response.defer(ephemeral=True)
         async with trava_carteira:
             _, _, dados = await abrir_carteiras(it.guild)
@@ -1735,6 +1675,488 @@ class CarteiraView(discord.ui.View):
         await it.followup.send(embed=e, ephemeral=True)
 
 
+
+
+# ===== FINANCEIRO DOS ADMs: APs concluídos, pagamentos e histórico =====
+from zoneinfo import ZoneInfo
+
+FUSO_ORG = ZoneInfo("America/Sao_Paulo")
+CANAL_DADOS_ADM = "financeiro-adm-dados"
+trava_financeiro = asyncio.Lock()
+
+
+def padrao_financeiro_adm():
+    return {
+        "config": {"horario": "20:00", "notificar": "ambos"},
+        "adms": {},
+        "partidas": [],
+        "pagamentos": [],
+        "notificacoes": {}
+    }
+
+
+async def abrir_financeiro_adm(guild):
+    canal, msg, dados = await ler_dados(
+        guild, CANAL_DADOS_ADM, "financeiro-adm", padrao_financeiro_adm())
+    dados.setdefault("config", {"horario": "20:00", "notificar": "ambos"})
+    dados["config"].setdefault("horario", "20:00")
+    dados["config"].setdefault("notificar", "ambos")
+    dados.setdefault("adms", {})
+    dados.setdefault("partidas", [])
+    dados.setdefault("pagamentos", [])
+    dados.setdefault("notificacoes", {})
+    return canal, msg, dados
+
+
+async def salvar_financeiro_adm(canal, msg, dados):
+    bruto = json.dumps(dados, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    arquivo = discord.File(io.BytesIO(bruto), filename="financeiro-adms.json")
+    if msg:
+        await msg.edit(attachments=[arquivo])
+    else:
+        await canal.send(file=arquivo)
+
+
+def formatar_centavos_assinado(valor):
+    valor = int(valor)
+    sinal = "-" if valor < 0 else ""
+    return sinal + formatar_reais_centavos(abs(valor))
+
+
+def partidas_pendentes_adm(dados, adm_id):
+    pagas = {
+        str(pid)
+        for pagamento in dados.get("pagamentos", [])
+        if str(pagamento.get("adm_id")) == str(adm_id)
+        for pid in pagamento.get("partidas", [])
+    }
+    return [
+        p for p in dados.get("partidas", [])
+        if str(p.get("adm_id")) == str(adm_id)
+        and p.get("status", "pendente") == "pendente"
+        and str(p.get("id")) not in pagas
+    ]
+
+
+def resumo_adm(dados, adm_id):
+    pendentes = partidas_pendentes_adm(dados, adm_id)
+    agrupado = {}
+    total = 0
+    quantidade_aps = 0
+    ajustes = 0
+    for partida in pendentes:
+        valor_base = int(partida.get("valor_base_centavos", 0))
+        valor = int(partida.get("valor_centavos", 0))
+        item = agrupado.setdefault(valor_base, {"quantidade": 0, "total": 0, "ajustes": 0})
+        eh_ajuste = str(partida.get("id", "")).startswith(("estorno-", "recredito-"))
+        if eh_ajuste:
+            item["ajustes"] += 1
+            ajustes += 1
+        else:
+            item["quantidade"] += 1
+            quantidade_aps += 1
+        item["total"] += valor
+        total += valor
+    return pendentes, agrupado, total, quantidade_aps, ajustes
+
+
+
+def canal_financeiro_adm(guild, adm_id):
+    return discord.utils.get(guild.text_channels, name=f"adm-financeiro-{adm_id}")
+
+
+async def atualizar_painel_individual_adm(guild, adm_id):
+    canal = canal_financeiro_adm(guild, adm_id)
+    if canal is None:
+        return
+    _, _, dados = await abrir_financeiro_adm(guild)
+    pendentes, agrupado, total, quantidade_aps, ajustes = resumo_adm(dados, adm_id)
+    membro = guild.get_member(int(adm_id))
+    nome = membro.mention if membro else f"<@{adm_id}>"
+    e = discord.Embed(
+        title="💼 Financeiro individual do ADM",
+        description=f"**ADM:** {nome}\n**Partidas AP pendentes:** {quantidade_aps}\n"
+                    f"**Total líquido a receber:** {formatar_centavos_assinado(total)}",
+        color=0xE5C07B if total else 0x7F8C8D)
+    if agrupado:
+        linhas = []
+        for valor_base, item in sorted(agrupado.items(), reverse=True):
+            linhas.append(
+                f"• AP {formatar_reais_centavos(valor_base)} + taxa "
+                f"{formatar_reais_centavos(taxa_para_centavos(valor_base))} — "
+                f"{item['quantidade']} partida(s) — "
+                f"{formatar_centavos_assinado(item['total'])} líquido dos 2 lados")
+        e.add_field(name="Detalhamento por valor da partida", value="\n".join(linhas)[:1024], inline=False)
+    if ajustes:
+        e.add_field(name="Ajustes de partidas desfeitas", value=str(ajustes), inline=True)
+    if not pendentes:
+        e.add_field(name="Pendências", value="Nenhuma partida pendente no momento.", inline=False)
+
+    pagamentos = [
+        p for p in dados.get("pagamentos", [])
+        if str(p.get("adm_id")) == str(adm_id)
+    ][-5:]
+    if pagamentos:
+        linhas = []
+        for pg in reversed(pagamentos):
+            quando = int(pg.get("quando", 0))
+            linhas.append(
+                f"• {formatar_reais_centavos(int(pg.get('total_centavos', 0)))} — "
+                f"<t:{quando}:f> — confirmado por <@{pg.get('confirmado_por')}>")
+        e.add_field(name="Últimos pagamentos confirmados", value="\n".join(linhas)[:1024], inline=False)
+    e.set_footer(text=f"adm-financeiro|{adm_id}")
+    msg_painel = None
+    async for msg in canal.history(limit=20):
+        if msg.author == guild.me and msg.embeds and msg.embeds[0].footer.text.startswith("adm-financeiro|"):
+            msg_painel = msg
+            break
+    view = ConfirmarPagamentoAdmView()
+    view.confirmar.disabled = total <= 0
+    if msg_painel:
+        await msg_painel.edit(embed=e, view=view)
+    else:
+        await canal.send(embed=e, view=view)
+
+
+async def criar_canal_financeiro_adm(guild, membro):
+    nome = f"adm-financeiro-{membro.id}"
+    canal = discord.utils.get(guild.text_channels, name=nome)
+    if canal is None:
+        acesso = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True,
+            attach_files=True, embed_links=True)
+        perms = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: acesso,
+            membro: acesso,
+        }
+        dono = guild.get_member(guild.owner_id)
+        if dono:
+            perms[dono] = acesso
+        cargo_lider = discord.utils.get(guild.roles, name=CARGO_LIDER)
+        if cargo_lider:
+            perms[cargo_lider] = acesso
+        canal = await guild.create_text_channel(
+            nome, overwrites=perms,
+            topic=f"Financeiro privado do ADM {membro.id}; histórico permanente de APs e pagamentos.")
+        await canal.send(
+            f"{membro.mention} este é seu canal financeiro privado. "
+            "Aqui ficam registrados os APs concluídos que você puxar, separados por valor, "
+            "e os pagamentos feitos pela organização.")
+    async with trava_financeiro:
+        canal_dados, msg_dados, dados = await abrir_financeiro_adm(guild)
+        dados["adms"].setdefault(str(membro.id), {})["canal_id"] = canal.id
+        await salvar_financeiro_adm(canal_dados, msg_dados, dados)
+    await atualizar_painel_individual_adm(guild, str(membro.id))
+    return canal
+
+
+async def registrar_ap_adm(guild, adm_id, room_id, valor_base_centavos):
+    """Registra uma única vez, apenas quando um vencedor é confirmado."""
+    if not adm_id or int(valor_base_centavos) <= 0:
+        return
+    adm_id = str(adm_id)
+    room_id = str(room_id)
+    async with trava_financeiro:
+        canal, msg, dados = await abrir_financeiro_adm(guild)
+        existente = next((p for p in dados["partidas"] if str(p.get("id")) == room_id), None)
+        if existente:
+            if existente.get("status") == "revertida":
+                existente["status"] = "pendente"
+                existente["reconfirmada_quando"] = int(time.time())
+                estorno = next(
+                    (p for p in dados["partidas"]
+                     if str(p.get("id")) == f"estorno-{room_id}"),
+                    None)
+                if estorno:
+                    estorno_pago = any(
+                        str(estorno.get("id")) in {str(x) for x in pg.get("partidas", [])}
+                        for pg in dados["pagamentos"]
+                        if str(pg.get("adm_id")) == adm_id)
+                    if estorno_pago:
+                        # O estorno já foi abatido de um pagamento anterior: credita de volta no próximo.
+                        dados["partidas"].append({
+                            "id": f"recredito-{room_id}-{int(time.time())}",
+                            "adm_id": adm_id,
+                            "valor_base_centavos": int(existente.get("valor_base_centavos", 0)),
+                            "valor_centavos": int(existente.get("valor_centavos", 0)),
+                            "quando": int(time.time()),
+                            "status": "pendente",
+                            "descricao": f"Recrédito da partida {room_id}"
+                        })
+                    elif estorno.get("status") == "pendente":
+                        estorno["status"] = "revertida"
+                        estorno["cancelado_quando"] = int(time.time())
+                await salvar_financeiro_adm(canal, msg, dados)
+            else:
+                return
+        else:
+            # Soma o que cada jogador efetivamente paga (AP + taxa) dos dois lados.
+            taxa_centavos = taxa_para_centavos(int(valor_base_centavos))
+            por_jogador = int(valor_base_centavos) + taxa_centavos
+            total = por_jogador * 2
+            dados["partidas"].append({
+                "id": room_id,
+                "adm_id": adm_id,
+                "valor_base_centavos": int(valor_base_centavos),
+                "taxa_centavos": taxa_centavos,
+                "valor_por_jogador_centavos": por_jogador,
+                "valor_centavos": total,
+                "quando": int(time.time()),
+                "status": "pendente"
+            })
+            dados["adms"].setdefault(adm_id, {"canal_id": None})
+            await salvar_financeiro_adm(canal, msg, dados)
+    membro = guild.get_member(int(adm_id))
+    if membro:
+        await criar_canal_financeiro_adm(guild, membro)
+    await atualizar_painel_individual_adm(guild, adm_id)
+
+
+
+async def reverter_ap_adm(guild, room_id):
+    """Desfaz AP se um resultado for desfeito; nunca apaga o registro original."""
+    room_id = str(room_id)
+    async with trava_financeiro:
+        canal, msg, dados = await abrir_financeiro_adm(guild)
+        original = next((p for p in dados["partidas"] if str(p.get("id")) == room_id), None)
+        if not original or original.get("status") == "revertida":
+            return
+        ja_pago = any(
+            str(original["id"]) in {str(x) for x in pg.get("partidas", [])}
+            for pg in dados["pagamentos"] if str(pg.get("adm_id")) == str(original.get("adm_id"))
+        )
+        original["status"] = "revertida"
+        original["revertida_quando"] = int(time.time())
+        if ja_pago:
+            # Estorno já pago vira ajuste negativo no próximo fechamento.
+            dados["partidas"].append({
+                "id": f"estorno-{room_id}",
+                "adm_id": str(original["adm_id"]),
+                "valor_base_centavos": int(original.get("valor_base_centavos", 0)),
+                "valor_centavos": -int(original.get("valor_centavos", 0)),
+                "quando": int(time.time()),
+                "status": "pendente",
+                "descricao": f"Estorno da partida {room_id}"
+            })
+        await salvar_financeiro_adm(canal, msg, dados)
+    await atualizar_painel_individual_adm(guild, str(original["adm_id"]))
+
+
+class ConfirmarPagamentoAdmView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Confirmar pagamento", emoji="✅",
+        style=discord.ButtonStyle.success, custom_id="adm_financeiro:confirmar")
+    async def confirmar(self, it: discord.Interaction, _):
+        if not da_equipe(it.user):
+            return await it.response.send_message(
+                "Somente o dono e o Sub dono podem confirmar pagamentos de ADM.", ephemeral=True)
+        if not it.message.embeds or not it.message.embeds[0].footer.text.startswith("adm-financeiro|"):
+            return await it.response.send_message("Painel financeiro inválido.", ephemeral=True)
+        adm_id = it.message.embeds[0].footer.text.split("|", 1)[1]
+        await it.response.defer(ephemeral=True)
+        async with trava_financeiro:
+            canal_dados, msg_dados, dados = await abrir_financeiro_adm(it.guild)
+            pendentes = partidas_pendentes_adm(dados, adm_id)
+            total = sum(int(p.get("valor_centavos", 0)) for p in pendentes)
+            if not pendentes or total <= 0:
+                await atualizar_painel_individual_adm(it.guild, adm_id)
+                return await it.followup.send(
+                    "Não existe valor positivo pendente para pagar a este ADM.", ephemeral=True)
+            ids_partidas = [str(p["id"]) for p in pendentes]
+            pagamento_id = f"{adm_id}-{int(time.time())}-{it.user.id}"
+            dados["pagamentos"].append({
+                "id": pagamento_id,
+                "adm_id": adm_id,
+                "partidas": ids_partidas,
+                "total_centavos": total,
+                "quando": int(time.time()),
+                "confirmado_por": str(it.user.id)
+            })
+            await salvar_financeiro_adm(canal_dados, msg_dados, dados)
+        await atualizar_painel_individual_adm(it.guild, adm_id)
+        await it.followup.send(
+            f"✅ Pagamento de **{formatar_reais_centavos(total)}** registrado para <@{adm_id}>. "
+            f"Confirmado por {it.user.mention}; histórico preservado.",
+            ephemeral=True)
+
+
+class ModalHorarioPagamentoAdm(discord.ui.Modal, title="Horário de pagamento dos ADMs"):
+    horario = discord.ui.TextInput(
+        label="Horário (Brasília, HH:MM)", placeholder="20:00",
+        min_length=5, max_length=5)
+
+    async def on_submit(self, it: discord.Interaction):
+        if not da_equipe(it.user):
+            return await it.response.send_message("Só o dono e o Sub dono.", ephemeral=True)
+        await it.response.defer(ephemeral=True)
+        valor = self.horario.value.strip()
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", valor):
+            return await it.followup.send("Horário inválido. Use HH:MM, por exemplo 20:30.", ephemeral=True)
+        async with trava_financeiro:
+            canal, msg, dados = await abrir_financeiro_adm(it.guild)
+            dados["config"]["horario"] = valor
+            await salvar_financeiro_adm(canal, msg, dados)
+        await painel_config_financeiro_adm(it.guild)
+        await it.followup.send(
+            f"✅ Horário de aviso/pagamento dos ADMs definido para **{valor} (Brasília)**.",
+            ephemeral=True)
+
+
+class AlvoAvisoAdmSelect(discord.ui.Select):
+    def __init__(self, alvo="ambos"):
+        super().__init__(
+            placeholder="Quem será mencionado no lembrete?",
+            min_values=1, max_values=1,
+            options=[
+                discord.SelectOption(label="Dono", value="dono", default=alvo == "dono"),
+                discord.SelectOption(label="Sub dono", value="subdono", default=alvo == "subdono"),
+                discord.SelectOption(label="Dono e Sub dono", value="ambos", default=alvo == "ambos"),
+            ],
+            custom_id="adm_financeiro:alvo")
+
+    async def callback(self, it: discord.Interaction):
+        if not da_equipe(it.user):
+            return await it.response.send_message("Só o dono e o Sub dono.", ephemeral=True)
+        await it.response.defer(ephemeral=True)
+        async with trava_financeiro:
+            canal, msg, dados = await abrir_financeiro_adm(it.guild)
+            dados["config"]["notificar"] = self.values[0]
+            await salvar_financeiro_adm(canal, msg, dados)
+        await painel_config_financeiro_adm(it.guild)
+        await it.followup.send(
+            f"✅ Lembretes configurados para: **{self.values[0]}**.", ephemeral=True)
+
+
+class ConfigFinanceiroAdmView(discord.ui.View):
+    def __init__(self, alvo="ambos"):
+        super().__init__(timeout=None)
+        self.add_item(AlvoAvisoAdmSelect(alvo))
+
+    @discord.ui.button(
+        label="Configurar horário", emoji="🕒",
+        style=discord.ButtonStyle.primary, custom_id="adm_financeiro:horario")
+    async def horario(self, it: discord.Interaction, _):
+        if not da_equipe(it.user):
+            return await it.response.send_message("Só o dono e o Sub dono.", ephemeral=True)
+        await it.response.send_modal(ModalHorarioPagamentoAdm())
+
+
+async def painel_config_financeiro_adm(guild):
+    canal = await canal_config_pix(guild)
+    async with trava_financeiro:
+        _, _, dados = await abrir_financeiro_adm(guild)
+    e = discord.Embed(
+        title="💸 Pagamentos dos ADMs",
+        description=(
+            f"**Horário configurado:** {dados['config'].get('horario', '20:00')} (Brasília)\n"
+            f"**Lembrete para:** {dados['config'].get('notificar', 'ambos')}\n\n"
+            "O bot soma os APs concluídos de cada ADM e avisa somente quando houver valor pendente. "
+            "Partidas canceladas não entram no cálculo. O botão de confirmação fica no canal privado do ADM."
+        ),
+        color=0xE5C07B)
+    view = ConfigFinanceiroAdmView(dados["config"].get("notificar", "ambos"))
+    async for msg in canal.history(limit=30):
+        if msg.author == guild.me and msg.embeds and msg.embeds[0].title == "💸 Pagamentos dos ADMs":
+            return await msg.edit(embed=e, view=view)
+    await canal.send(embed=e, view=view)
+
+
+async def lembretes_pagamento_adm(guild):
+    agora = datetime.now(FUSO_ORG)
+    data_chave = agora.strftime("%Y-%m-%d")
+    async with trava_financeiro:
+        canal_dados, msg_dados, dados = await abrir_financeiro_adm(guild)
+        horario = str(dados["config"].get("horario", "20:00"))
+        if agora.strftime("%H:%M") < horario:
+            return
+        alvo = dados["config"].get("notificar", "ambos")
+        pendencias = {}
+        for adm_id in {str(p.get("adm_id")) for p in dados["partidas"]
+                       if p.get("status", "pendente") == "pendente"}:
+            itens = partidas_pendentes_adm(dados, adm_id)
+            total = sum(int(p.get("valor_centavos", 0)) for p in itens)
+            quantidade_aps = sum(
+                1 for p in itens
+                if not str(p.get("id", "")).startswith(("estorno-", "recredito-")))
+            quantidade_ajustes = len(itens) - quantidade_aps
+            if itens and total > 0 and dados["notificacoes"].get(adm_id) != data_chave:
+                pendencias[adm_id] = (quantidade_aps, quantidade_ajustes, total)
+    if not pendencias:
+        return  # Sem APs concluídos/saldo pendente: não notifica ninguém.
+
+    ids = []
+    if alvo in ("dono", "ambos"):
+        ids.append(guild.owner_id)
+    if alvo in ("subdono", "ambos"):
+        cargo = discord.utils.get(guild.roles, name=CARGO_LIDER)
+        if cargo:
+            ids.extend(m.id for m in cargo.members)
+    mencoes = " ".join(f"<@{uid}>" for uid in dict.fromkeys(ids))
+
+    enviados = []
+    for adm_id, (quantidade, ajustes, total) in pendencias.items():
+        canal_adm = canal_financeiro_adm(guild, adm_id)
+        if canal_adm is None:
+            membro = guild.get_member(int(adm_id))
+            if membro:
+                canal_adm = await criar_canal_financeiro_adm(guild, membro)
+        if canal_adm:
+            await canal_adm.send(
+                f"🔔 {mencoes} — existe pagamento pendente para <@{adm_id}>: "
+                f"**{quantidade} AP(s)** e **{ajustes} ajuste(s)**, "
+                f"total **{formatar_centavos_assinado(total)}**. "
+                "Confira e, após realizar a transferência, confirme no painel abaixo.")
+            enviados.append(adm_id)
+
+    if enviados:
+        async with trava_financeiro:
+            canal_dados, msg_dados, dados = await abrir_financeiro_adm(guild)
+            for adm_id in enviados:
+                dados["notificacoes"][adm_id] = data_chave
+            await salvar_financeiro_adm(canal_dados, msg_dados, dados)
+
+
+
+@tasks.loop(minutes=1)
+async def verificar_pagamentos_adms():
+    for guild in bot.guilds:
+        try:
+            await lembretes_pagamento_adm(guild)
+        except Exception as e:
+            print(f"Falha nos lembretes financeiros dos ADMs: {e!r}")
+
+
+
+
+
+async def desativar_aprovacoes_de_idade_antigas(guild):
+    """Preserva o histórico antigo, mas desativa botões de aprovação/expulsão por idade."""
+    canal = discord.utils.get(guild.text_channels, name="aprovacoes")
+    if canal is None:
+        return
+    async for msg in canal.history(limit=100):
+        if msg.author == guild.me and msg.components:
+            try:
+                await msg.edit(view=None)
+            except discord.HTTPException:
+                pass
+    if canal.name == "aprovacoes":
+        try:
+            await canal.edit(name="arquivo-aprovacoes-antigas")
+        except discord.HTTPException:
+            pass
+    try:
+        await canal.send(
+            "ℹ️ A verificação de idade para jogadores foi desativada. "
+            "Todos podem entrar na fila e jogar sem aprovação manual.")
+    except discord.HTTPException:
+        pass
+
+
 class Bot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
@@ -1743,11 +2165,12 @@ class Bot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def on_member_join(self, membro):
-        if not membro.bot:
-            await pedir_aprovacao(membro)
+        # Jogadores entram e podem jogar sem aprovação manual de idade.
+        return
 
     async def on_ready(self):
         for guild in self.guilds:
+            await desativar_aprovacoes_de_idade_antigas(guild)
             await painel_controle(guild)
             await painel_vaga(guild)
             await postar(guild, "ticket-x1-br", discord.Embed(
@@ -1759,6 +2182,16 @@ class Bot(discord.Client):
             await sem_travar(painel_carteira(guild))
             await canal_saques_publicos(guild)
             await canal_config_pix(guild)
+            await painel_config_financeiro_adm(guild)
+            cargo_adm = discord.utils.get(guild.roles, name=CARGO_ADM)
+            if cargo_adm:
+                for membro_adm in cargo_adm.members:
+                    if membro_adm.bot or canal_financeiro_adm(guild, membro_adm.id):
+                        continue
+                    try:
+                        await criar_canal_financeiro_adm(guild, membro_adm)
+                    except discord.HTTPException as erro:
+                        print(f"Não consegui criar o financeiro de {membro_adm.id}: {erro!r}")
             await painel_disponiveis(guild)
             await canal_equipe(guild, "espera")
             await ajustar_acesso(guild, (await ler_estado(guild))[1])
@@ -1775,12 +2208,18 @@ class Bot(discord.Client):
             backup_diario.start()
         if not limpar_salas_sem_pagamento.is_running():
             limpar_salas_sem_pagamento.start()
+        if not verificar_pagamentos_adms.is_running():
+            verificar_pagamentos_adms.start()
+        if not relatorios_diarios.is_running():
+            relatorios_diarios.start()
         print("Conectado como", self.user)
 
     async def close(self):
         sinal.cancel()
         backup_diario.cancel()
         limpar_salas_sem_pagamento.cancel()
+        verificar_pagamentos_adms.cancel()
+        relatorios_diarios.cancel()
         if not getattr(self, "perdeu_lideranca", False):   # se perdeu a vaga, o novo líder cuida do status
             for g in self.guilds:
                 try:
@@ -1804,12 +2243,13 @@ class Bot(discord.Client):
         self.add_view(FecharTicket())
         self.add_view(IniciarSala())
         self.add_view(ConfirmarPartidaView())
-        self.add_view(Aprovacao())
         self.add_view(CarteiraView())
         self.add_view(PedidoSaqueView())
         self.add_view(SaqueConcluidoView())
         self.add_view(ConfigPixView())
         self.add_view(ConfirmarPagamentoView())
+        self.add_view(ConfirmarPagamentoAdmView())
+        self.add_view(ConfigFinanceiroAdmView())
         await self.tree.sync()
 
 
@@ -1822,8 +2262,6 @@ async def carteira_adicionar(it: discord.Interaction, jogador: discord.Member,
                              valor: app_commands.Range[float, 0.01, 1000000.0]):
     if not da_equipe(it.user):
         return await it.response.send_message("Só o dono e o Sub dono podem fazer isso.", ephemeral=True)
-    if not usuario_verificado(jogador):
-        return await it.response.send_message("O membro precisa estar aprovado no cargo +18.", ephemeral=True)
     await it.response.defer(ephemeral=True)
     centavos = int(round(valor * 100))
     async with trava_carteira:
@@ -1879,15 +2317,13 @@ async def paineis(it: discord.Interaction):
     await it.followup.send(f"Painéis enviados em {total} canais.", ephemeral=True)
 
 
-@bot.tree.command(description="Pede aprovação de quem já está no servidor")
+@bot.tree.command(description="Informa sobre a entrada livre de jogadores")
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 async def pendentes(it: discord.Interaction):
-    await it.response.defer(ephemeral=True)
-    for m in it.guild.members:
-        if not m.bot and not discord.utils.get(m.roles, name=CARGO_ADULTO):
-            await pedir_aprovacao(m)
-    await it.followup.send("Veja o canal aprovacoes.", ephemeral=True)
+    await it.response.send_message(
+        "A verificação de idade dos jogadores foi desativada. Todos podem entrar na fila e jogar sem aprovação manual.",
+        ephemeral=True)
 
 
 @bot.tree.command(description="Coloca a foto nos painéis já enviados")
@@ -2232,11 +2668,16 @@ async def erro_comando(it: discord.Interaction, erro):
     traceback.print_exception(type(erro), erro, erro.__traceback__)
 
 
-@bot.tree.command(name="restaurar_backup", description="Volta a carteira ou o ranking para o último backup")
+@bot.tree.command(name="restaurar_backup", description="Restaura carteira, ranking ou financeiro dos ADMs")
 @app_commands.guild_only()
 @app_commands.describe(qual="O que restaurar")
 @app_commands.choices(qual=[app_commands.Choice(name="Carteira", value="carteira"),
-                            app_commands.Choice(name="Ranking", value="ranking")])
+                            app_commands.Choice(name="Ranking", value="ranking"),
+                            app_commands.Choice(name="Financeiro ADM", value="financeiro-adm"),
+                            app_commands.Choice(name="Configurações da organização", value="org-config"),
+                            app_commands.Choice(name="Auditoria", value="auditoria"),
+                            app_commands.Choice(name="Reputação", value="reputacao"),
+                            app_commands.Choice(name="Contestações", value="contestacoes")])
 async def restaurar_backup(it: discord.Interaction, qual: app_commands.Choice[str]):
     if not da_equipe(it.user):
         return await it.response.send_message("Só o dono e o Sub dono.", ephemeral=True)
@@ -2254,6 +2695,16 @@ async def restaurar_backup(it: discord.Interaction, qual: app_commands.Choice[st
         return await it.followup.send("O backup mais recente também está ilegível.", ephemeral=True)
     if chave == "carteira":
         nome_canal, trava_x, nome_arquivo = "carteira-dados", trava_carteira, "carteira-reais.json"
+    elif chave == "financeiro-adm":
+        nome_canal, trava_x, nome_arquivo = CANAL_DADOS_ADM, trava_financeiro, "financeiro-adms.json"
+    elif chave == "org-config":
+        nome_canal, trava_x, nome_arquivo = "org-config-dados", trava_org, "org-config.json"
+    elif chave == "auditoria":
+        nome_canal, trava_x, nome_arquivo = "auditoria-dados", trava_org, "auditoria.json"
+    elif chave == "reputacao":
+        nome_canal, trava_x, nome_arquivo = "reputacao-dados", trava_org, "reputacao.json"
+    elif chave == "contestacoes":
+        nome_canal, trava_x, nome_arquivo = "contestacoes-dados", trava_org, "contestacoes.json"
     else:
         nome_canal, trava_x, nome_arquivo = "ranking-dados", trava_rank, "ranking.json"
     async with trava_x:
@@ -2270,9 +2721,322 @@ async def restaurar_backup(it: discord.Interaction, qual: app_commands.Choice[st
             await canal.send(file=arquivo)
     if chave == "ranking":
         await sem_travar(painel_ranking(it.guild))
+    elif chave == "financeiro-adm":
+        _, _, financeiro = await abrir_financeiro_adm(it.guild)
+        for adm_id in financeiro.get("adms", {}):
+            await atualizar_painel_individual_adm(it.guild, adm_id)
     await it.followup.send(
         f"✅ {qual.name} restaurada do backup de {discord.utils.format_dt(msg_backup.created_at, 'f')}. "
         "O que aconteceu depois desse backup precisa ser refeito.", ephemeral=True)
+
+
+# ===== GESTÃO DA ORGANIZAÇÃO: painel, auditoria, reputação e contestações =====
+trava_org = asyncio.Lock()
+
+
+def padrao_org():
+    return {
+        "manutencao": {"ativa": False, "motivo": ""},
+        "config": {"fuso": "America/Sao_Paulo", "relatorio_diario": True,
+                   "politica_ausencia": "A equipe deve registrar W.O. após analisar a partida."}
+    }
+
+
+async def abrir_json_extra(guild, nome, chave, padrao):
+    return await ler_dados(guild, nome, chave, padrao)
+
+
+async def salvar_json_extra(canal, msg, dados, nome_arquivo):
+    bruto = json.dumps(dados, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    arquivo = discord.File(io.BytesIO(bruto), filename=nome_arquivo)
+    if msg:
+        await msg.edit(attachments=[arquivo])
+    else:
+        await canal.send(file=arquivo)
+
+
+async def abrir_dados_org(guild):
+    canal, msg, dados = await abrir_json_extra(guild, "org-config-dados", "org-config", padrao_org())
+    dados.setdefault("manutencao", {"ativa": False, "motivo": ""})
+    dados.setdefault("config", {})
+    dados["manutencao"].setdefault("ativa", False)
+    dados["manutencao"].setdefault("motivo", "")
+    dados["config"].setdefault("fuso", "America/Sao_Paulo")
+    dados["config"].setdefault("relatorio_diario", True)
+    dados["config"].setdefault("politica_ausencia", "A equipe deve registrar W.O. após analisar a partida.")
+    return canal, msg, dados
+
+
+async def abrir_auditoria(guild):
+    canal, msg, dados = await abrir_json_extra(guild, "auditoria-dados", "auditoria", {"eventos": []})
+    dados.setdefault("eventos", [])
+    return canal, msg, dados
+
+
+async def abrir_reputacao(guild):
+    canal, msg, dados = await abrir_json_extra(guild, "reputacao-dados", "reputacao", {"jogadores": {}, "ocorrencias": []})
+    dados.setdefault("jogadores", {})
+    dados.setdefault("ocorrencias", [])
+    return canal, msg, dados
+
+
+async def abrir_contestacoes(guild):
+    canal, msg, dados = await abrir_json_extra(guild, "contestacoes-dados", "contestacoes", {"itens": []})
+    dados.setdefault("itens", [])
+    return canal, msg, dados
+
+
+async def registrar_auditoria(guild, autor, acao, detalhes=""):
+    async with trava_org:
+        canal, msg, dados = await abrir_auditoria(guild)
+        dados["eventos"].append({"id": f"{int(time.time()*1000)}-{random.randint(1000,9999)}",
+                                 "autor": int(autor.id), "acao": str(acao)[:100],
+                                 "detalhes": str(detalhes)[:500],
+                                 "data": discord.utils.utcnow().isoformat()})
+        dados["eventos"] = dados["eventos"][-2000:]
+        await salvar_json_extra(canal, msg, dados, "auditoria.json")
+
+
+def eh_gestor(membro):
+    return membro.guild_permissions.administrator or da_equipe(membro)
+
+
+async def montar_painel_admin(guild):
+    _, _, rank = await abrir_ranking(guild)
+    _, _, carteiras = await abrir_carteiras(guild)
+    _, _, fin = await abrir_financeiro_adm(guild)
+    _, _, cfg = await abrir_dados_org(guild)
+    _, _, cont = await abrir_contestacoes(guild)
+    pendencias = sum(1 for x in cont.get("itens", []) if x.get("status") == "aberta")
+    saldo_jogadores = sum(int(v) for v in carteiras.get("saldos_centavos", {}).values())
+    partidas_registradas = len(rank.get("salas", []))
+    pendentes_adm = sum(max(0, int(resumo_adm(fin, aid)[2]))
+                        for aid in fin.get("adms", {}))
+    e = discord.Embed(title="🛡️ Central administrativa", color=0xE5C07B,
+                      description="Resumo operacional da organização. Use os comandos administrativos para gerenciar cada área.")
+    e.add_field(name="🏆 Partidas no ranking", value=str(partidas_registradas), inline=True)
+    e.add_field(name="💰 Saldo nas carteiras", value=formatar_reais_centavos(saldo_jogadores), inline=True)
+    e.add_field(name="🧾 A pagar aos ADMs", value=formatar_reais_centavos(pendentes_adm), inline=True)
+    e.add_field(name="📨 Contestações abertas", value=str(pendencias), inline=True)
+    e.add_field(name="🛠️ Manutenção", value="ATIVA" if cfg["manutencao"].get("ativa") else "Desativada", inline=True)
+    e.add_field(name="📦 Backups", value="Automáticos a cada 24 horas; retenção de 14 conjuntos.", inline=False)
+    e.set_footer(text="Valores são controles internos do bot; confira os registros antes de qualquer movimentação real.")
+    return e
+
+
+@bot.tree.command(name="painel_admin", description="Abre a central administrativa da organização")
+@app_commands.guild_only()
+async def painel_admin(it: discord.Interaction):
+    if not eh_gestor(it.user):
+        return await it.response.send_message("Somente o dono, Sub dono ou administradores.", ephemeral=True)
+    await it.response.send_message(embed=await montar_painel_admin(it.guild), ephemeral=True)
+    await registrar_auditoria(it.guild, it.user, "abriu painel administrativo")
+
+
+@bot.tree.command(name="modo_manutencao", description="Pausa ou libera a entrada de novas partidas")
+@app_commands.guild_only()
+@app_commands.describe(acao="Ativar ou desativar", motivo="Motivo exibido para a equipe")
+@app_commands.choices(acao=[app_commands.Choice(name="Ativar", value="ativar"),
+                            app_commands.Choice(name="Desativar", value="desativar")])
+async def modo_manutencao(it: discord.Interaction, acao: app_commands.Choice[str], motivo: str = ""):
+    if not da_equipe(it.user):
+        return await it.response.send_message("Somente o dono ou Sub dono pode alterar a manutenção.", ephemeral=True)
+    await it.response.defer(ephemeral=True)
+    async with trava_org:
+        canal, msg, dados = await abrir_dados_org(it.guild)
+        dados["manutencao"] = {"ativa": acao.value == "ativar", "motivo": motivo[:300]}
+        await salvar_json_extra(canal, msg, dados, "org-config.json")
+    await registrar_auditoria(it.guild, it.user, "modo manutenção", f"{acao.value}: {motivo}")
+    await it.followup.send("🛠️ Manutenção ativada: novas entradas nas filas foram pausadas." if acao.value == "ativar"
+                           else "✅ Manutenção desativada: as filas estão liberadas.", ephemeral=True)
+
+
+@bot.tree.command(name="relatorio_org", description="Gera um resumo operacional e financeiro")
+@app_commands.guild_only()
+async def relatorio_org(it: discord.Interaction):
+    if not eh_gestor(it.user):
+        return await it.response.send_message("Somente a equipe administrativa.", ephemeral=True)
+    await it.response.defer(ephemeral=True)
+    _, _, rank = await abrir_ranking(it.guild)
+    _, _, carteira = await abrir_carteiras(it.guild)
+    _, _, fin = await abrir_financeiro_adm(it.guild)
+    _, _, rep = await abrir_reputacao(it.guild)
+    _, _, cont = await abrir_contestacoes(it.guild)
+    abertas = sum(1 for x in cont["itens"] if x.get("status") == "aberta")
+    linhas = [f"**Vitórias no ranking:** {sum(int(v) for v in rank.get('pontos', {}).values())}",
+              f"**Partidas com registro:** {len(rank.get('salas', []))}",
+              f"**Saldo total nas carteiras:** {formatar_reais_centavos(sum(int(v) for v in carteira.get('saldos_centavos', {}).values()))}",
+              f"**ADMs cadastrados no financeiro:** {len(fin.get('adms', {}))}",
+              f"**Pagamentos de ADM registrados:** {len(fin.get('pagamentos', []))}",
+              f"**Ocorrências de reputação:** {len(rep.get('ocorrencias', []))}",
+              f"**Contestações abertas:** {abertas}",
+              "\n*O relatório é um resumo interno; não substitui extrato bancário ou conciliação contábil.*"]
+    e = discord.Embed(title="📊 Relatório da organização", description="\n".join(linhas), color=0xE5C07B,
+                      timestamp=discord.utils.utcnow())
+    await it.followup.send(embed=e, ephemeral=True)
+    await registrar_auditoria(it.guild, it.user, "gerou relatório da organização")
+
+
+@bot.tree.command(name="contestar_partida", description="Abre uma contestação sobre uma partida")
+@app_commands.guild_only()
+@app_commands.describe(partida="ID do canal ou número da partida", motivo="Explique o que aconteceu")
+async def contestar_partida(it: discord.Interaction, partida: str, motivo: app_commands.Range[str, 8, 800]):
+    await it.response.defer(ephemeral=True)
+    async with trava_org:
+        canal, msg, dados = await abrir_contestacoes(it.guild)
+        item_id = f"C{int(time.time())}-{random.randint(100,999)}"
+        item = {"id": item_id, "autor": int(it.user.id), "partida": partida[:100],
+                "motivo": motivo, "status": "aberta", "criada_em": discord.utils.utcnow().isoformat(),
+                "resolvida_por": None, "resolucao": None}
+        dados["itens"].append(item)
+        await salvar_json_extra(canal, msg, dados, "contestacoes.json")
+    try:
+        equipe = await canal_equipe(it.guild, "contestacoes")
+        await equipe.send(f"📨 Nova contestação **{item_id}** de {it.user.mention}\nPartida: `{partida}`\nMotivo: {motivo}")
+    except discord.HTTPException:
+        pass
+    await it.followup.send(f"Sua contestação foi registrada com o protocolo **{item_id}**. A equipe irá analisar.", ephemeral=True)
+
+
+@bot.tree.command(name="resolver_contestacao", description="Registra a decisão de uma contestação")
+@app_commands.guild_only()
+@app_commands.describe(protocolo="Código informado ao jogador", decisao="Decisão e justificativa")
+async def resolver_contestacao(it: discord.Interaction, protocolo: str, decisao: app_commands.Range[str, 5, 500]):
+    if not da_equipe(it.user):
+        return await it.response.send_message("Somente o dono ou Sub dono pode resolver contestações.", ephemeral=True)
+    await it.response.defer(ephemeral=True)
+    async with trava_org:
+        canal, msg, dados = await abrir_contestacoes(it.guild)
+        item = next((x for x in dados["itens"] if x.get("id") == protocolo), None)
+        if not item:
+            return await it.followup.send("Protocolo não encontrado.", ephemeral=True)
+        if item.get("status") != "aberta":
+            return await it.followup.send("Essa contestação já foi resolvida.", ephemeral=True)
+        item.update(status="resolvida", resolvida_por=int(it.user.id), resolucao=decisao,
+                    resolvida_em=discord.utils.utcnow().isoformat())
+        await salvar_json_extra(canal, msg, dados, "contestacoes.json")
+    await registrar_auditoria(it.guild, it.user, "resolveu contestação", f"{protocolo}: {decisao}")
+    membro = it.guild.get_member(item["autor"])
+    if membro:
+        try:
+            await membro.send(f"📨 Sua contestação **{protocolo}** foi analisada.\nDecisão: {decisao}")
+        except discord.HTTPException:
+            pass
+    await it.followup.send(f"Contestação {protocolo} resolvida.", ephemeral=True)
+
+
+@bot.tree.command(name="registrar_ocorrencia", description="Registra W.O., abandono ou conduta inadequada")
+@app_commands.guild_only()
+@app_commands.describe(jogador="Jogador envolvido", tipo="Tipo de ocorrência", motivo="Justificativa")
+@app_commands.choices(tipo=[app_commands.Choice(name="Abandono / não comparecimento", value="abandono"),
+                            app_commands.Choice(name="Conduta inadequada", value="conduta"),
+                            app_commands.Choice(name="W.O. confirmado", value="wo"),
+                            app_commands.Choice(name="Advertência", value="advertencia")])
+async def registrar_ocorrencia(it: discord.Interaction, jogador: discord.Member,
+                               tipo: app_commands.Choice[str], motivo: app_commands.Range[str, 5, 400]):
+    if not eh_gestor(it.user) and not discord.utils.get(it.user.roles, name=CARGO_ADM):
+        return await it.response.send_message("Somente a equipe pode registrar ocorrências.", ephemeral=True)
+    await it.response.defer(ephemeral=True)
+    async with trava_org:
+        canal, msg, dados = await abrir_reputacao(it.guild)
+        pontos = {"abandono": -2, "wo": -2, "conduta": -3, "advertencia": -1}[tipo.value]
+        uid = str(jogador.id)
+        perfil = dados["jogadores"].setdefault(uid, {"pontuacao": 0, "ocorrencias": 0})
+        perfil["pontuacao"] = int(perfil.get("pontuacao", 0)) + pontos
+        perfil["ocorrencias"] = int(perfil.get("ocorrencias", 0)) + 1
+        dados["ocorrencias"].append({"jogador": jogador.id, "tipo": tipo.value, "pontos": pontos,
+                                     "motivo": motivo, "autor": it.user.id,
+                                     "data": discord.utils.utcnow().isoformat()})
+        dados["ocorrencias"] = dados["ocorrencias"][-3000:]
+        await salvar_json_extra(canal, msg, dados, "reputacao.json")
+    await registrar_auditoria(it.guild, it.user, "registrou ocorrência", f"{jogador.id}: {tipo.value} - {motivo}")
+    await it.followup.send(f"Ocorrência registrada para {jogador.mention}. Pontuação atual: {perfil['pontuacao']}.", ephemeral=True)
+
+
+@bot.tree.command(name="reputacao_jogador", description="Consulta a reputação de um jogador")
+@app_commands.guild_only()
+async def reputacao_jogador(it: discord.Interaction, jogador: discord.Member):
+    _, _, dados = await abrir_reputacao(it.guild)
+    perfil = dados["jogadores"].get(str(jogador.id), {"pontuacao": 0, "ocorrencias": 0})
+    e = discord.Embed(title=f"⭐ Reputação — {jogador.display_name}", color=0xE5C07B)
+    e.add_field(name="Pontuação", value=str(perfil.get("pontuacao", 0)), inline=True)
+    e.add_field(name="Ocorrências", value=str(perfil.get("ocorrencias", 0)), inline=True)
+    e.set_footer(text="A pontuação é um indicador interno, não uma punição automática.")
+    await it.response.send_message(embed=e, ephemeral=True)
+
+
+@bot.tree.command(name="estatisticas_adm", description="Mostra o desempenho financeiro e operacional dos ADMs")
+@app_commands.guild_only()
+async def estatisticas_adm(it: discord.Interaction, adm: discord.Member | None = None):
+    if not eh_gestor(it.user):
+        return await it.response.send_message("Somente a equipe administrativa.", ephemeral=True)
+    _, _, dados = await abrir_financeiro_adm(it.guild)
+    alvos = [str(adm.id)] if adm else list(dados.get("adms", {}).keys())
+    linhas = []
+    for aid in alvos:
+        partidas = [p for p in dados.get("partidas", [])
+                    if str(p.get("adm_id")) == aid and p.get("status", "pendente") != "revertida"
+                    and not str(p.get("id", "")).startswith(("estorno-", "recredito-"))]
+        total_gerado = sum(int(p.get("valor_centavos", 0)) for p in partidas)
+        pagas = [pg for pg in dados.get("pagamentos", []) if str(pg.get("adm_id")) == aid]
+        total_pago = sum(int(pg.get("total_centavos", pg.get("total", 0))) for pg in pagas)
+        pendente = max(0, total_gerado - total_pago)
+        linhas.append(f"<@{aid}> — **{len(partidas)} APs** | Gerado: {formatar_reais_centavos(total_gerado)} | Pago: {formatar_reais_centavos(total_pago)} | Pendente: {formatar_reais_centavos(pendente)}")
+    e = discord.Embed(title="📈 Desempenho dos ADMs", description="\n".join(linhas) or "Nenhum ADM com registro financeiro.", color=0xE5C07B)
+    await it.response.send_message(embed=e, ephemeral=True)
+    await registrar_auditoria(it.guild, it.user, "consultou estatísticas dos ADMs", str(adm.id) if adm else "todos")
+
+
+@bot.tree.command(name="auditoria_admin", description="Consulta as últimas ações administrativas")
+@app_commands.guild_only()
+@app_commands.describe(quantidade="Quantidade de eventos, até 20")
+async def auditoria_admin(it: discord.Interaction, quantidade: app_commands.Range[int, 1, 20] = 10):
+    if not eh_gestor(it.user):
+        return await it.response.send_message("Somente a equipe administrativa.", ephemeral=True)
+    _, _, dados = await abrir_auditoria(it.guild)
+    eventos = dados.get("eventos", [])[-quantidade:]
+    linhas = [f"`{x.get('data','')[:16].replace('T',' ')}` <@{x.get('autor')}> — **{x.get('acao')}** {x.get('detalhes','')}" for x in reversed(eventos)]
+    e = discord.Embed(title="🧾 Auditoria administrativa", description="\n".join(linhas) or "Nenhum evento registrado.", color=0xE5C07B)
+    await it.response.send_message(embed=e, ephemeral=True)
+
+
+@bot.tree.command(name="config_relatorio", description="Ativa ou desativa o relatório diário automático")
+@app_commands.guild_only()
+@app_commands.describe(acao="Ativar ou desativar o relatório diário")
+@app_commands.choices(acao=[app_commands.Choice(name="Ativar", value="ativar"),
+                            app_commands.Choice(name="Desativar", value="desativar")])
+async def config_relatorio(it: discord.Interaction, acao: app_commands.Choice[str]):
+    if not da_equipe(it.user):
+        return await it.response.send_message("Somente o dono ou Sub dono pode alterar isso.", ephemeral=True)
+    async with trava_org:
+        canal, msg, dados = await abrir_dados_org(it.guild)
+        dados["config"]["relatorio_diario"] = acao.value == "ativar"
+        await salvar_json_extra(canal, msg, dados, "org-config.json")
+    await registrar_auditoria(it.guild, it.user, "configurou relatório diário", acao.value)
+    await it.response.send_message("Relatório diário ativado." if acao.value == "ativar" else "Relatório diário desativado.", ephemeral=True)
+
+
+@tasks.loop(minutes=1)
+async def relatorios_diarios():
+    from zoneinfo import ZoneInfo
+    agora = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    if agora.hour != 21:
+        return
+    chave_dia = agora.strftime("%Y-%m-%d")
+    for guild in bot.guilds:
+        try:
+            async with trava_org:
+                canal_dados_org, msg_dados, cfg = await abrir_dados_org(guild)
+                if not cfg.get("config", {}).get("relatorio_diario", True):
+                    continue
+                if cfg.get("ultimo_relatorio") == chave_dia:
+                    continue
+                cfg["ultimo_relatorio"] = chave_dia
+                await salvar_json_extra(canal_dados_org, msg_dados, cfg, "org-config.json")
+            canal = await canal_equipe(guild, "relatorio-diario")
+            await canal.send(embed=await montar_painel_admin(guild))
+        except Exception as erro:
+            print(f"Falha no relatório diário: {erro!r}")
 
 
 # ===== REVEZAMENTO ENTRE DOIS CELULARES (só um fica com o bot ligado) =====
