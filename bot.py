@@ -3,6 +3,10 @@ import io
 import json
 import os
 import random
+import sqlite3
+import uuid
+from pathlib import Path
+from datetime import timezone
 import re
 import signal
 import sys
@@ -10,6 +14,7 @@ import time
 import traceback
 import unicodedata
 from datetime import date, datetime
+from typing import Optional
 
 import discord
 from discord import app_commands
@@ -1735,6 +1740,263 @@ class CarteiraView(discord.ui.View):
         await it.followup.send(embed=e, ephemeral=True)
 
 
+
+# ============================================================================
+# CRIADOR FF — módulo incorporado neste arquivo para teste integrado
+# ============================================================================
+# Este núcleo organiza partidas e guarda dados localmente. Ele NÃO cria salas
+# nem envia comandos ao Free Fire. Isso depende de integração autorizada futura.
+
+FF_DB_PATH = Path(__file__).resolve().parent / "partidas_ff.db"
+FF_MODOS = {
+    "mobile": ["gelo_infinito", "gelo_normal"],
+    "misto": ["gelo_infinito", "gelo_normal"],
+    "emulador": ["gelo_infinito", "gelo_normal"],
+    "full_soco": ["so_capa", "normal"],
+    "1_vida": ["configuracao_a_confirmar"],
+}
+
+
+def ff_agora():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class CriadorFF:
+    def __init__(self, db_path=FF_DB_PATH):
+        self.db_path = str(db_path)
+        with sqlite3.connect(self.db_path) as con:
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS partidas (
+                    id TEXT PRIMARY KEY,
+                    jogador1_id TEXT NOT NULL,
+                    jogador2_id TEXT NOT NULL,
+                    modo TEXT NOT NULL,
+                    configuracao TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    room_id TEXT,
+                    room_password TEXT,
+                    mapa TEXT,
+                    confirmacao_go TEXT NOT NULL DEFAULT '[]',
+                    vencedor_id TEXT,
+                    observacoes TEXT,
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                )
+            """)
+
+    def _db(self):
+        con = sqlite3.connect(self.db_path)
+        con.row_factory = sqlite3.Row
+        return con
+
+    @staticmethod
+    def validar(modo, configuracao):
+        modo = str(modo).lower().strip()
+        configuracao = str(configuracao).lower().strip()
+        if modo not in FF_MODOS:
+            raise ValueError("Modo inválido.")
+        if configuracao not in FF_MODOS[modo]:
+            raise ValueError("Essa configuração não pertence ao modo escolhido.")
+        if configuracao == "configuracao_a_confirmar":
+            raise ValueError("As regras do modo 1 vida ainda precisam ser definidas.")
+
+    @staticmethod
+    def _item(row):
+        item = dict(row)
+        item["confirmacao_go"] = json.loads(item["confirmacao_go"])
+        return item
+
+    def obter(self, codigo):
+        with self._db() as con:
+            row = con.execute("SELECT * FROM partidas WHERE id = ?", (codigo,)).fetchone()
+            if row is None:
+                rows = con.execute("SELECT * FROM partidas WHERE id LIKE ?", (str(codigo) + "%",)).fetchall()
+                if len(rows) != 1:
+                    raise KeyError("Partida não encontrada ou código abreviado ambíguo.")
+                row = rows[0]
+        return self._item(row)
+
+    def criar(self, jogador1, jogador2, modo, configuracao, mapa=None):
+        if str(jogador1) == str(jogador2):
+            raise ValueError("Escolha dois jogadores diferentes.")
+        self.validar(modo, configuracao)
+        codigo, agora = uuid.uuid4().hex, ff_agora()
+        with self._db() as con:
+            con.execute("""INSERT INTO partidas
+                (id,jogador1_id,jogador2_id,modo,configuracao,status,mapa,criado_em,atualizado_em)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+                (codigo,str(jogador1),str(jogador2),modo,configuracao,
+                 "AGUARDANDO_INTEGRACAO",mapa,agora,agora))
+        return self.obter(codigo)
+
+    def listar(self, limite=10):
+        with self._db() as con:
+            rows = con.execute("SELECT * FROM partidas ORDER BY criado_em DESC LIMIT ?", (limite,)).fetchall()
+        return [self._item(row) for row in rows]
+
+    def registrar_sala(self, codigo, room_id, senha, mapa=None):
+        p = self.obter(codigo)
+        if p["status"] not in ("AGUARDANDO_INTEGRACAO", "SALA_REGISTRADA"):
+            raise ValueError("A partida não aceita dados de sala neste estado.")
+        if not str(room_id).strip() or not str(senha).strip():
+            raise ValueError("ID e senha são obrigatórios.")
+        with self._db() as con:
+            con.execute("""UPDATE partidas SET room_id=?,room_password=?,mapa=COALESCE(?,mapa),
+                status='AGUARDANDO_GO',atualizado_em=? WHERE id=?""",
+                (str(room_id).strip(),str(senha).strip(),mapa,ff_agora(),p["id"]))
+        return self.obter(p["id"])
+
+    def confirmar_go(self, codigo, jogador):
+        p = self.obter(codigo)
+        if p["status"] != "AGUARDANDO_GO":
+            raise ValueError("A partida ainda não está aguardando GO. Registre os dados da sala primeiro.")
+        jogador = str(jogador)
+        jogadores = {p["jogador1_id"], p["jogador2_id"]}
+        if jogador not in jogadores:
+            raise PermissionError("Você não participa desta partida.")
+        confirmados = set(p["confirmacao_go"])
+        confirmados.add(jogador)
+        status = "AMBOS_CONFIRMARAM" if confirmados == jogadores else "AGUARDANDO_GO"
+        with self._db() as con:
+            con.execute("UPDATE partidas SET confirmacao_go=?,status=?,atualizado_em=? WHERE id=?",
+                (json.dumps(sorted(confirmados)),status,ff_agora(),p["id"]))
+        return self.obter(p["id"])
+
+    def cancelar(self, codigo, motivo=None):
+        p = self.obter(codigo)
+        if p["status"] in ("FINALIZADA", "CANCELADA"):
+            raise ValueError("A partida já foi encerrada.")
+        with self._db() as con:
+            con.execute("UPDATE partidas SET status='CANCELADA',observacoes=?,atualizado_em=? WHERE id=?",
+                (motivo,ff_agora(),p["id"]))
+        return self.obter(p["id"])
+
+    def vencedor(self, codigo, jogador):
+        p = self.obter(codigo)
+        jogador = str(jogador)
+        if jogador not in (p["jogador1_id"], p["jogador2_id"]):
+            raise ValueError("O vencedor precisa ser um dos jogadores da partida.")
+        if p["status"] not in ("AMBOS_CONFIRMARAM", "AGUARDANDO_GO"):
+            raise ValueError("A partida não está em um estado que permita registrar vencedor.")
+        with self._db() as con:
+            con.execute("UPDATE partidas SET vencedor_id=?,status='FINALIZADA',atualizado_em=? WHERE id=?",
+                (jogador,ff_agora(),p["id"]))
+        return self.obter(p["id"])
+
+
+ff_sistema = CriadorFF()
+
+
+def criar_grupo_comandos_ff():
+    grupo = app_commands.Group(name="ff", description="Painel e gerenciamento do Criador FF")
+
+    @grupo.command(name="painel", description="Mostra o painel e os comandos do Criador FF")
+    @app_commands.guild_only()
+    async def painel(interaction: discord.Interaction):
+        e = discord.Embed(title="🎮 Painel do Criador FF", color=discord.Color.blurple(),
+            description=("Gerenciamento local de partidas integrado ao bot principal.\n\n"
+            "⚠️ Este sistema registra e organiza salas; ainda não cria nem inicia salas dentro do Free Fire."))
+        e.add_field(name="Modos", value=("📱 Mobile — Gelo infinito / Gelo normal\n"
+            "🔀 Misto — Gelo infinito / Gelo normal\n🖥️ Emulador — Gelo infinito / Gelo normal\n"
+            "👊 Full soco — Só capa / Normal\n❤️ 1 vida — regras pendentes"), inline=False)
+        e.add_field(name="Comandos", value=("`/ff modos` • ver predefinições\n"
+            "`/ff partida-criar` • cadastrar partida\n`/ff partidas` • listar partidas\n"
+            "`/ff partida-info` • consultar partida\n`/ff sala-registrar` • registrar ID/senha\n"
+            "`/ff confirmar-go` • confirmação do jogador\n`/ff cancelar` • cancelar\n"
+            "`/ff vencedor` • registrar vencedor"), inline=False)
+        await interaction.response.send_message(embed=e, ephemeral=True)
+
+    @grupo.command(name="modos", description="Mostra os modos e configurações disponíveis")
+    @app_commands.guild_only()
+    async def modos(interaction: discord.Interaction):
+        e = discord.Embed(title="Modos predefinidos", color=discord.Color.blurple())
+        nomes = {"gelo_infinito":"Gelo infinito", "gelo_normal":"Gelo normal", "so_capa":"Só capa", "normal":"Normal", "configuracao_a_confirmar":"A definir"}
+        for modo, configs in FF_MODOS.items():
+            e.add_field(name=modo.replace("_"," ").title(), value=" • ".join(nomes.get(c,c) for c in configs), inline=True)
+        await interaction.response.send_message(embed=e, ephemeral=True)
+
+    @grupo.command(name="partida-criar", description="Registra uma partida entre dois jogadores")
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.choices(modo=[app_commands.Choice(name="Mobile",value="mobile"),app_commands.Choice(name="Misto",value="misto"),app_commands.Choice(name="Emulador",value="emulador"),app_commands.Choice(name="Full soco",value="full_soco")])
+    @app_commands.choices(configuracao=[app_commands.Choice(name="Gelo infinito",value="gelo_infinito"),app_commands.Choice(name="Gelo normal",value="gelo_normal"),app_commands.Choice(name="Só capa",value="so_capa"),app_commands.Choice(name="Normal",value="normal")])
+    async def partida_criar(interaction: discord.Interaction, jogador1: discord.Member, jogador2: discord.Member,
+                            modo: app_commands.Choice[str], configuracao: app_commands.Choice[str], mapa: Optional[str] = None):
+        try:
+            p = ff_sistema.criar(jogador1.id,jogador2.id,modo.value,configuracao.value,mapa)
+        except (ValueError, sqlite3.Error) as exc:
+            return await interaction.response.send_message(f"❌ {exc}",ephemeral=True)
+        e = discord.Embed(title="Partida registrada",color=discord.Color.green())
+        e.add_field(name="Código",value=f"`{p['id'][:8]}`",inline=False)
+        e.add_field(name="Jogadores",value=f"{jogador1.mention} × {jogador2.mention}",inline=False)
+        e.add_field(name="Modo",value=f"{modo.name} • {configuracao.name}",inline=True)
+        e.add_field(name="Estado",value="Aguardando registro de sala",inline=True)
+        await interaction.response.send_message(embed=e,ephemeral=True)
+
+    @grupo.command(name="partidas", description="Lista as últimas partidas registradas")
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def partidas(interaction: discord.Interaction):
+        itens = ff_sistema.listar(10)
+        if not itens:
+            return await interaction.response.send_message("Ainda não existem partidas registradas.",ephemeral=True)
+        linhas = [f"`{p['id'][:8]}` • <@{p['jogador1_id']}> × <@{p['jogador2_id']}> • {p['modo']} • `{p['status']}`" for p in itens]
+        await interaction.response.send_message("\n".join(linhas),ephemeral=True)
+
+    @grupo.command(name="partida-info", description="Consulta uma partida pelo código")
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def partida_info(interaction: discord.Interaction, codigo: str):
+        try: p = ff_sistema.obter(codigo)
+        except KeyError as exc: return await interaction.response.send_message(f"❌ {exc}",ephemeral=True)
+        e = discord.Embed(title=f"Partida {p['id'][:8]}",color=discord.Color.blurple())
+        e.add_field(name="Jogadores",value=f"<@{p['jogador1_id']}> × <@{p['jogador2_id']}>",inline=False)
+        e.add_field(name="Modo",value=f"{p['modo']} / {p['configuracao']}",inline=True)
+        e.add_field(name="Status",value=p['status'],inline=True)
+        e.add_field(name="GO",value=f"{len(p['confirmacao_go'])}/2",inline=True)
+        if p.get("room_id"):
+            e.add_field(name="ID da sala",value=p["room_id"],inline=True)
+            e.add_field(name="Senha",value="Registrada (oculta)",inline=True)
+        await interaction.response.send_message(embed=e,ephemeral=True)
+
+    @grupo.command(name="sala-registrar", description="Registra ID e senha de uma sala já criada")
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def sala_registrar(interaction: discord.Interaction,codigo: str,id_sala: str,senha: str,mapa: Optional[str]=None):
+        try: p = ff_sistema.registrar_sala(codigo,id_sala,senha,mapa)
+        except (ValueError,KeyError) as exc: return await interaction.response.send_message(f"❌ {exc}",ephemeral=True)
+        await interaction.response.send_message(f"✅ Sala registrada para a partida `{p['id'][:8]}`. A senha ficou guardada no banco local.",ephemeral=True)
+
+    @grupo.command(name="confirmar-go", description="Confirma sua participação na partida")
+    @app_commands.guild_only()
+    async def confirmar_go(interaction: discord.Interaction,codigo: str):
+        try: p = ff_sistema.confirmar_go(codigo,interaction.user.id)
+        except (ValueError,KeyError,PermissionError) as exc: return await interaction.response.send_message(f"❌ {exc}",ephemeral=True)
+        if p["status"] == "AMBOS_CONFIRMARAM":
+            texto = "✅ Os dois jogadores confirmaram. O sistema registrou as confirmações; isso não inicia o Free Fire automaticamente."
+        else:
+            texto = f"✅ Confirmação registrada: {len(p['confirmacao_go'])}/2."
+        await interaction.response.send_message(texto,ephemeral=True)
+
+    @grupo.command(name="cancelar", description="Cancela uma partida")
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def cancelar(interaction: discord.Interaction,codigo: str,motivo: Optional[str]=None):
+        try: p = ff_sistema.cancelar(codigo,motivo)
+        except (ValueError,KeyError) as exc: return await interaction.response.send_message(f"❌ {exc}",ephemeral=True)
+        await interaction.response.send_message(f"🛑 Partida `{p['id'][:8]}` cancelada.",ephemeral=True)
+
+    @grupo.command(name="vencedor", description="Registra o vencedor de uma partida")
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def vencedor(interaction: discord.Interaction,codigo: str,jogador: discord.Member):
+        try: p = ff_sistema.vencedor(codigo,jogador.id)
+        except (ValueError,KeyError) as exc: return await interaction.response.send_message(f"❌ {exc}",ephemeral=True)
+        await interaction.response.send_message(f"🏆 {jogador.mention} registrado como vencedor de `{p['id'][:8]}`.",ephemeral=True)
+
+    return grupo
+
+
 class Bot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
@@ -1810,6 +2072,7 @@ class Bot(discord.Client):
         self.add_view(SaqueConcluidoView())
         self.add_view(ConfigPixView())
         self.add_view(ConfirmarPagamentoView())
+        self.tree.add_command(criar_grupo_comandos_ff())
         await self.tree.sync()
 
 
