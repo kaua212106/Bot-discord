@@ -9,6 +9,9 @@ import sys
 import time
 import traceback
 import unicodedata
+import urllib.parse
+import urllib.request
+import urllib.error
 from datetime import datetime
 
 import discord
@@ -479,7 +482,15 @@ class ConfirmarPagamentoView(discord.ui.View):
         if "|pago" not in topico:
             await it.channel.edit(topic=f"{topico}|pago")
         await it.response.send_message("✅ Pagamentos desta partida confirmados.", ephemeral=True)
-        await it.channel.send("✅ **Os pagamentos foram conferidos pelo dono/Sub dono.** Agora o ADM pode enviar o ID e a senha da sala!")
+        ids_jogadores = (it.channel.topic or "").split()[:2]
+        mencoes_jogadores = " ".join(f"<@{uid}>" for uid in ids_jogadores if uid.isdigit())
+        await it.channel.send(
+            "✅ **Os pagamentos foram conferidos pelo dono/Sub dono.** "
+            "Agora o ADM pode enviar o ID e a senha da sala!\n\n"
+            f"{mencoes_jogadores} — Se houver suspeita de hack, xit ou outra irregularidade, "
+            "use o comando **`/meet`** para solicitar uma verificação de tela pelo Google Meet. "
+            "A reunião será exclusiva desta partida."
+        )
 
 
 async def enviar_cobranca_pix(canal, guild, jogadores, valor_partida_centavos, taxa_centavos, adm_id):
@@ -1035,7 +1046,7 @@ async def sinal():
 
 
 TEXTO_VAGA = ("Quer fazer parte da equipe da **Org X1 BR**? Como ADM você organiza as partidas, "
-              "ajuda os jogadores e cresce junto com a org.\\n\\n"
+              "ajuda os jogadores e cresce junto com a org.\n\n"
               "**Como funciona:** envie seus dados básicos e aguarde a aprovação manual "
               "do dono ou Sub dono. Não solicitamos CPF nem data de nascimento.")
 
@@ -1112,10 +1123,10 @@ class Analise(discord.ui.View):
             _, _, financeiro = await abrir_financeiro_adm(it.guild)
             horario = financeiro.get("config", {}).get("horario", "20:00")
             texto = (
-                "✅ **Você foi aprovado como ADM da organização!**\\n\\n"
-                "• A conta utilizada para organizar as partidas será a conta da organização.\\n"
-                f"• Todos os APs concluídos que você puxar serão contabilizados e pagos no horário configurado: **{horario} (Brasília)**.\\n"
-                "• O histórico e os valores ficam no seu canal financeiro privado.\\n"
+                "✅ **Você foi aprovado como ADM da organização!**\n\n"
+                "• A conta utilizada para organizar as partidas será a conta da organização.\n"
+                f"• Todos os APs concluídos que você puxar serão contabilizados e pagos no horário configurado: **{horario} (Brasília)**.\n"
+                "• O histórico e os valores ficam no seu canal financeiro privado.\n"
                 f"• Acesse {canal_adm.mention} para acompanhar suas partidas e pagamentos."
             )
         else:
@@ -1184,12 +1195,12 @@ class Ticket(discord.ui.View):
         await it.followup.send(f"Ticket criado: {canal.mention}", ephemeral=True)
 
 
-COMO = ("1. Escolha o canal do modo que quer jogar.\\n"
-        "2. No painel do valor, toque no tipo de partida.\\n"
-        "3. Com dois jogadores, entre na sala criada e ambos toquem em **💠 Confirmar partida**.\\n"
-        "4. Realizem o Pix, enviem os comprovantes e aguardem o dono/Sub dono confirmar o pagamento.\\n"
-        "5. Só depois da confirmação o ADM envia ID e senha; então use **🚀 Iniciar sala**.\\n"
-        "6. No fim, o ADM marca o vencedor no ranking.\\n\\n"
+COMO = ("1. Escolha o canal do modo que quer jogar.\n"
+        "2. No painel do valor, toque no tipo de partida.\n"
+        "3. Com dois jogadores, entre na sala criada e ambos toquem em **💠 Confirmar partida**.\n"
+        "4. Realizem o Pix, enviem os comprovantes e aguardem o dono/Sub dono confirmar o pagamento.\n"
+        "5. Só depois da confirmação o ADM envia ID e senha; então use **🚀 Iniciar sala**.\n"
+        "6. No fim, o ADM marca o vencedor no ranking.\n\n"
         "Não é necessária aprovação de idade para jogar. Problema na partida? Abra um ticket.")
 
 
@@ -2875,6 +2886,144 @@ async def relatorio_org(it: discord.Interaction):
                       timestamp=discord.utils.utcnow())
     await it.followup.send(embed=e, ephemeral=True)
     await registrar_auditoria(it.guild, it.user, "gerou relatório da organização")
+
+
+
+# ===== VERIFICAÇÃO DE TELA PELO GOOGLE MEET =====
+# Configure no ambiente: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET e GOOGLE_REFRESH_TOKEN.
+# O token precisa ter o escopo https://www.googleapis.com/auth/meetings.space.created.
+def _criar_reuniao_google_meet():
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    refresh_token = os.getenv("GOOGLE_REFRESH_TOKEN", "").strip()
+    if not all((client_id, client_secret, refresh_token)):
+        raise RuntimeError(
+            "Integração Google Meet não configurada. Faltam GOOGLE_CLIENT_ID, "
+            "GOOGLE_CLIENT_SECRET ou GOOGLE_REFRESH_TOKEN."
+        )
+
+    dados_token = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    req_token = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=dados_token,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req_token, timeout=20) as resposta:
+        token_json = json.loads(resposta.read().decode("utf-8"))
+    access_token = token_json.get("access_token")
+    if not access_token:
+        raise RuntimeError("Google não retornou um token de acesso válido.")
+
+    req_meet = urllib.request.Request(
+        "https://meet.googleapis.com/v2/spaces",
+        data=b"{}",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req_meet, timeout=25) as resposta:
+        meet_json = json.loads(resposta.read().decode("utf-8"))
+    link = meet_json.get("meetingUri")
+    if not link:
+        raise RuntimeError("A API do Google Meet não retornou o link da reunião.")
+    return link
+
+
+@bot.tree.command(name="meet", description="Solicita uma verificação de tela pelo Google Meet nesta partida")
+@app_commands.guild_only()
+async def meet(it: discord.Interaction):
+    if not it.channel or not isinstance(it.channel, discord.TextChannel) or not it.channel.name.startswith("sala-"):
+        return await it.response.send_message(
+            "Use `/meet` dentro do canal da sua partida.", ephemeral=True
+        )
+
+    partes_topico = (it.channel.topic or "").split()
+    ids_jogadores = partes_topico[:2]
+    if len(ids_jogadores) < 2 or not all(x.isdigit() for x in ids_jogadores):
+        return await it.response.send_message(
+            "Não consegui identificar os jogadores desta partida. Avise a administração.", ephemeral=True
+        )
+
+    eh_jogador = str(it.user.id) in ids_jogadores
+    eh_equipe_partida = da_equipe(it.user) or bool(
+        discord.utils.get(getattr(it.user, "roles", []), name=CARGO_ADM)
+    )
+    if not eh_jogador and not eh_equipe_partida:
+        return await it.response.send_message(
+            "Somente os jogadores desta partida ou a equipe responsável podem solicitar a verificação.",
+            ephemeral=True,
+        )
+
+    if "|pago" not in (it.channel.topic or ""):
+        return await it.response.send_message(
+            "🔒 O `/meet` fica disponível depois que o dono ou Sub dono confirmar os pagamentos.",
+            ephemeral=True,
+        )
+
+    # Um link exclusivo por partida evita múltiplas reuniões e abuso do comando.
+    topico = it.channel.topic or ""
+    existente = re.search(r"(?:^|\s)meet=(https://meet\.google\.com/[^\s]+)", topico)
+    if existente:
+        link = existente.group(1)
+        await it.response.send_message(
+            f"Já existe uma reunião exclusiva para esta partida: {link}", ephemeral=True
+        )
+        return
+
+    await it.response.defer(ephemeral=True, thinking=True)
+    try:
+        link = await asyncio.to_thread(_criar_reuniao_google_meet)
+    except urllib.error.HTTPError as erro:
+        detalhe = erro.read().decode("utf-8", "replace")[:500]
+        print(f"Google Meet HTTP {erro.code}: {detalhe}")
+        return await it.followup.send(
+            "Não consegui criar a reunião no Google Meet. A integração pode estar sem autorização "
+            "ou com a API desativada. Avise a administração.", ephemeral=True
+        )
+    except Exception as erro:
+        print(f"Falha ao criar reunião Google Meet: {erro!r}")
+        return await it.followup.send(
+            "A criação do Meet ainda não está configurada. A administração precisa cadastrar "
+            "as credenciais do Google antes de usar este recurso.", ephemeral=True
+        )
+
+    # Salva o link no tópico do canal para impedir duplicidade mesmo após reiniciar o bot.
+    novo_topico = (topico + f" meet={link}")[:1024]
+    try:
+        await it.channel.edit(topic=novo_topico, reason=f"Reunião Meet solicitada por {it.user}")
+    except discord.HTTPException:
+        # Não publica link se não conseguir persistir o bloqueio anti-duplicidade.
+        return await it.followup.send(
+            "A reunião foi criada, mas não consegui registrar o link com segurança. "
+            "Não tente novamente; avise a administração.", ephemeral=True
+        )
+
+    mentions = " ".join(f"<@{uid}>" for uid in ids_jogadores)
+    embed = discord.Embed(
+        title="📺 Transmissão — Google Meet",
+        color=0x2EAD72,
+        description=(
+            "Para transmitir pelo celular, abra o link no aplicativo Google Meet.\n\n"
+            "1. Toque no link e entre na reunião.\n"
+            "2. Entre como convidado, se essa opção estiver disponível.\n"
+            "3. Toque em **Compartilhar tela** e confirme o compartilhamento.\n\n"
+            f"**Link exclusivo desta partida:**\n{link}\n\n"
+            "A verificação deve ser acompanhada por um ADM. Compartilhe somente a tela necessária "
+            "à análise e feche informações pessoais antes de iniciar."
+        ),
+    )
+    embed.set_footer(text="Uma reunião por partida • Não reutilizar em outras partidas")
+    await it.channel.send(content=f"{mentions} — verificação de tela solicitada por {it.user.mention}.", embed=embed)
+    await registrar_auditoria(it.guild, it.user, "solicitou verificação Google Meet", it.channel.name)
+    await it.followup.send("✅ Reunião criada e enviada aos jogadores desta partida.", ephemeral=True)
 
 
 @bot.tree.command(name="contestar_partida", description="Abre uma contestação sobre uma partida")
