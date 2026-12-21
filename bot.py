@@ -121,9 +121,13 @@ async def sem_travar(coro):
 
 # os pontos ficam num arquivo dentro do Discord, então valem em qualquer celular
 async def abrir_ranking(guild):
-    canal, msg, dados = await ler_dados(guild, "ranking-dados", "ranking", {"pontos": {}, "salas": []})
+    canal, msg, dados = await ler_dados(
+        guild, "ranking-dados", "ranking",
+        {"pontos": {}, "salas": [], "historico_partidas": {}}
+    )
     dados.setdefault("pontos", {})
     dados.setdefault("salas", [])
+    dados.setdefault("historico_partidas", {})
     return canal, msg, dados
 
 
@@ -242,12 +246,16 @@ class Desfazer(discord.ui.View):
                         carteira["movimentos"] = movimentos[-500:]
                         await salvar_carteiras(canal_carteira, msg_carteira, carteira)
             stats = dados.setdefault("stats", {})
+            historicos = dados.setdefault("historico_partidas", {})
             for uid in map(str, r[1]):
                 st = stats.get(uid)
-                if st is None:
-                    continue
-                chave = "v" if uid == vencedor else "d"
-                st[chave] = max(st.get(chave, 0) - 1, 0)
+                if st is not None:
+                    chave = "v" if uid == vencedor else "d"
+                    st[chave] = max(st.get(chave, 0) - 1, 0)
+                historicos[uid] = [
+                    item for item in historicos.get(uid, [])
+                    if str(item.get("partida")) != str(sala)
+                ]
             pontos = dados["pontos"].get(vencedor, 0) - 1
             if pontos > 0:
                 dados["pontos"][vencedor] = pontos
@@ -316,11 +324,27 @@ class Vencedor(discord.ui.View):
                 dados["salas"].append(it.channel.id)
                 dados.setdefault("resultados", {})[str(it.channel.id)] = [jogador.id, [p.id for p in jogadores], premio_centavos]
                 stats = dados.setdefault("stats", {})
+                historicos = dados.setdefault("historico_partidas", {})
+                agora_registro = discord.utils.utcnow().isoformat()
                 for p in jogadores:
                     st = stats.setdefault(str(p.id), {"v": 0, "d": 0})
-                    st["v" if p.id == jogador.id else "d"] += 1
+                    venceu = p.id == jogador.id
+                    st["v" if venceu else "d"] += 1
+                    adversario = next((x.id for x in jogadores if x.id != p.id), None)
+                    historicos.setdefault(str(p.id), []).append({
+                        "partida": int(it.channel.id), "adversario": adversario,
+                        "resultado": "vitoria" if venceu else "derrota",
+                        "premio_centavos": int(premio_centavos) if venceu else 0,
+                        "data": agora_registro,
+                    })
+                    historicos[str(p.id)] = historicos[str(p.id)][-100:]
                 await salvar_ranking(canal, msg, dados)
             await registrar(it, jogador, jogadores, premio_centavos)
+            await sem_travar(registrar_auditoria(
+                it.guild, it.user, "registrou resultado da partida",
+                f"partida={it.channel.id}; vencedor={jogador.id}; jogadores="
+                f"{','.join(str(p.id) for p in jogadores)}; premio_centavos={premio_centavos}"
+            ))
             partes_topico = (it.channel.topic or "").split()
             adm_id = partes_topico[3] if len(partes_topico) >= 4 else None
             valor_base_centavos = int(partes_topico[2]) if len(partes_topico) >= 3 else 0
@@ -897,6 +921,17 @@ class Painel(discord.ui.View):
             return await it.response.send_message("⚠️ Sistema temporariamente indisponível. A equipe foi avisada.", ephemeral=True)
         await it.response.defer()
         async with trava:
+            # Um jogador só pode ocupar uma fila por vez, mesmo em painéis/valores diferentes.
+            outra_fila = next(
+                ((mid, item) for mid, item in filas.items()
+                 if mid != it.message.id and item[0] == it.user.id),
+                None,
+            )
+            if outra_fila:
+                return await it.followup.send(
+                    "Você já está aguardando em outra fila. Saia dela antes de escolher outro valor ou modo.",
+                    ephemeral=True,
+                )
             campos = it.message.embeds[0].fields
             formato, valor = campos[0].value, campos[1].value
             espera = filas.get(it.message.id)
@@ -2389,6 +2424,32 @@ async def mudar_pontos(it, jogador, quantidade):
     await it.followup.send(f"{jogador.mention} agora tem {max(resto, 0)} ponto(s).", ephemeral=True)
 
 
+@bot.tree.command(name="meu_historico", description="Consulta suas últimas partidas, vitórias e derrotas")
+@app_commands.guild_only()
+async def meu_historico(it: discord.Interaction):
+    await it.response.defer(ephemeral=True)
+    _, _, dados = await abrir_ranking(it.guild)
+    uid = str(it.user.id)
+    stats = dados.get("stats", {}).get(uid, {"v": 0, "d": 0})
+    total = int(stats.get("v", 0)) + int(stats.get("d", 0))
+    aproveitamento = f"{int(stats.get('v', 0)) * 100 / total:.0f}%" if total else "—"
+    registros = dados.get("historico_partidas", {}).get(uid, [])[-8:]
+    linhas = []
+    for item in reversed(registros):
+        resultado = "🏆 Vitória" if item.get("resultado") == "vitoria" else "❌ Derrota"
+        adversario = item.get("adversario")
+        data = str(item.get("data", ""))[:16].replace("T", " ")
+        linhas.append(f"{resultado} • contra <@{adversario}> • `{data}` • partida `{item.get('partida')}`")
+    e = discord.Embed(title="📋 Seu histórico de partidas", color=0xE5C07B)
+    e.add_field(name="Partidas", value=str(total), inline=True)
+    e.add_field(name="Vitórias", value=str(stats.get("v", 0)), inline=True)
+    e.add_field(name="Derrotas", value=str(stats.get("d", 0)), inline=True)
+    e.add_field(name="Aproveitamento", value=aproveitamento, inline=True)
+    e.add_field(name="Últimas partidas", value="\n".join(linhas) or "Nenhuma partida concluída registrada.", inline=False)
+    e.set_footer(text="Histórico pessoal • Para contestar um resultado, use /contestar_partida")
+    await it.followup.send(embed=e, ephemeral=True)
+
+
 @bot.tree.command(description="Mostra o histórico de um jogador")
 @app_commands.guild_only()
 async def historico(it: discord.Interaction, jogador: discord.User):
@@ -2396,13 +2457,25 @@ async def historico(it: discord.Interaction, jogador: discord.User):
         return await it.response.send_message("Só o dono e o Sub dono.", ephemeral=True)
     await it.response.defer(ephemeral=True)
     _, _, dados = await abrir_ranking(it.guild)
-    st = dados.get("stats", {}).get(str(jogador.id), {"v": 0, "d": 0})
-    total = st["v"] + st["d"]
-    taxa = f"{st['v'] * 100 / total:.0f}%" if total else "—"
+    uid = str(jogador.id)
+    st = dados.get("stats", {}).get(uid, {"v": 0, "d": 0})
+    total = int(st.get("v", 0)) + int(st.get("d", 0))
+    taxa = f"{int(st.get('v', 0)) * 100 / total:.0f}%" if total else "—"
     e = discord.Embed(title="📋 Histórico", description=jogador.mention, color=0xE5C07B)
-    for nome, valor in (("Partidas", total), ("Vitórias", st["v"]), ("Derrotas", st["d"]),
-                        ("Aproveitamento", taxa), ("Pontos no ranking", dados["pontos"].get(str(jogador.id), 0))):
-        e.add_field(name=nome, value=str(valor))
+    for nome, valor in (("Partidas", total), ("Vitórias", st.get("v", 0)), ("Derrotas", st.get("d", 0)),
+                        ("Aproveitamento", taxa), ("Pontos no ranking", dados["pontos"].get(uid, 0))):
+        e.add_field(name=nome, value=str(valor), inline=True)
+    registros = dados.get("historico_partidas", {}).get(uid, [])[-8:]
+    linhas = []
+    for item in reversed(registros):
+        resultado = "🏆 Vitória" if item.get("resultado") == "vitoria" else "❌ Derrota"
+        linhas.append(
+            f"{resultado} • contra <@{item.get('adversario')}> • "
+            f"`{str(item.get('data', ''))[:16].replace('T', ' ')}` • partida `{item.get('partida')}`"
+        )
+    e.add_field(name="Últimas partidas registradas", value="\n".join(linhas) or
+                "Sem histórico detalhado (partidas antigas anteriores a esta atualização podem não aparecer).",
+                inline=False)
     await it.followup.send(embed=e, ephemeral=True)
 
 
